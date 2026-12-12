@@ -3,6 +3,7 @@
 import os
 import csv
 import io
+from datetime import datetime
 
 from aqt import mw
 from aqt.qt import (
@@ -37,10 +38,54 @@ from . import anki_helpers
 from . import detector
 from . import importer
 from . import ui
+from .tabs.import_tab import (
+    BULK_COLUMN_INDEX,
+    BULK_COLUMN_KEYS,
+    BULK_DEFAULT_COLUMN_WIDTHS,
+    BULK_SORTABLE_KEYS,
+    COL_ACTIONS,
+    COL_DATE_CREATED,
+    COL_DELIMITER,
+    COL_NAME,
+    COL_NOTETYPE,
+    COL_ROWS,
+    COL_STATUS,
+)
 
 PROFILE_KEY_LAST_DIR = "csv_import_plus_last_dir"
 CONFIG_KEY_CONFIRM_CLIPBOARD_QUICK_IMPORT = "confirm_clipboard_quick_import"
 CONFIG_KEY_ALLOW_ANY_CLIPBOARD_QUICK_IMPORT = "allow_any_clipboard_quick_import"
+# Bulk-table preferences, persisted in the addon config (survives restarts).
+CONFIG_KEY_BULK_SORT_COLUMN = "bulk_table_sort_column"
+CONFIG_KEY_BULK_SORT_ORDER = "bulk_table_sort_order"
+CONFIG_KEY_BULK_COLUMN_ORDER = "bulk_table_column_order"
+CONFIG_KEY_BULK_COLUMN_WIDTHS = "bulk_table_column_widths"
+
+
+def file_created_timestamp(path):
+    """Timestamp shown/sorted in the Date Created column for *path*.
+
+    Uses the birth time where the platform exposes it, otherwise the file's
+    modification time (the time a downloaded/generated CSV was written).
+    Returns 0.0 for files that can no longer be stat'ed.
+    """
+    try:
+        st = os.stat(path)
+    except Exception:
+        return 0.0
+    birthtime = getattr(st, "st_birthtime", None)
+    if birthtime:
+        return float(birthtime)
+    return float(st.st_mtime)
+
+
+def format_created_timestamp(timestamp):
+    if not timestamp:
+        return ""
+    try:
+        return datetime.fromtimestamp(float(timestamp)).strftime("%Y-%m-%d %H:%M:%S")
+    except Exception:
+        return ""
 
 
 class CSVImportPlusDialog(QDialog):
@@ -54,6 +99,14 @@ class CSVImportPlusDialog(QDialog):
         self.locked_deck_name = None
         self.confirm_clipboard_quick_import = False
         self.allow_any_clipboard_quick_import = False
+        # Bulk-table sort state: column key (see BULK_COLUMN_KEYS) + "asc"/"desc".
+        self.bulk_sort_column = None
+        self.bulk_sort_order = "asc"
+        self.bulk_file_details = []
+        self._restoring_bulk_table = False
+        self._bulk_header_save_timer = QTimer(self)
+        self._bulk_header_save_timer.setSingleShot(True)
+        self._bulk_header_save_timer.timeout.connect(self._save_bulk_table_prefs)
         self._analysis_timer = QTimer(self)
         self._analysis_timer.setSingleShot(True)
         self._analysis_timer.timeout.connect(self.on_content_changed)
@@ -84,39 +137,60 @@ class CSVImportPlusDialog(QDialog):
         self.setAcceptDrops(True)
 
     def closeEvent(self, event):
+        # Flush a pending debounced header resize/move save so the last
+        # width/position change is not lost when the dialog is closed.
+        try:
+            if self._bulk_header_save_timer.isActive():
+                self._bulk_header_save_timer.stop()
+                self._save_bulk_table_prefs()
+        except Exception:
+            pass
         self.deleteLater()
         event.accept()
 
-    def dragEnterEvent(self, event):
-        if event.mimeData().hasUrls():
-            for url in event.mimeData().urls():
+    @staticmethod
+    def _valid_paths_from_mime(mime_data):
+        paths = []
+        if mime_data is not None and mime_data.hasUrls():
+            for url in mime_data.urls():
                 path = url.toLocalFile()
-                if path.lower().endswith(('.csv', '.txt', '.tsv')):
-                    event.acceptProposedAction()
-                    return
+                if path and path.lower().endswith(('.csv', '.txt', '.tsv')):
+                    paths.append(path)
+        return paths
+
+    def handle_dropped_file_paths(self, valid_paths):
+        """Load dropped file(s) into the bulk table (even a single file).
+
+        Used by the dialog's own drop handler as well as by child widgets
+        (CSV editor, bulk table) that would otherwise swallow the drop.
+        Returns True if the paths were handled.
+        """
+        if not valid_paths:
+            return False
+        if self.file_paths:
+            self.add_file_paths(valid_paths)
+        elif self.file_path:
+            all_paths = [self.file_path]
+            for p in valid_paths:
+                if p not in all_paths:
+                    all_paths.append(p)
+            self.load_files(all_paths)
+        else:
+            self.load_files(valid_paths)
+        return True
+
+    def dragEnterEvent(self, event):
+        if self._valid_paths_from_mime(event.mimeData()):
+            event.acceptProposedAction()
+            return
         super().dragEnterEvent(event)
 
     def dropEvent(self, event):
-        if event.mimeData().hasUrls():
-            urls = event.mimeData().urls()
-            valid_paths = []
-            for url in urls:
-                path = url.toLocalFile()
-                if path.lower().endswith(('.csv', '.txt', '.tsv')):
-                    valid_paths.append(path)
-            if valid_paths:
-                if self.file_paths:
-                    self.add_file_paths(valid_paths)
-                elif self.file_path:
-                    all_paths = [self.file_path]
-                    for p in valid_paths:
-                        if p not in all_paths:
-                            all_paths.append(p)
-                    self.load_files(all_paths)
-                else:
-                    self.load_files(valid_paths)
-                event.acceptProposedAction()
-                return
+        if self.handle_dropped_file_paths(
+            self._valid_paths_from_mime(event.mimeData())
+        ):
+            event.acceptProposedAction()
+            return
         super().dropEvent(event)
 
     # -------------------- UI --------------------
@@ -160,6 +234,7 @@ class CSVImportPlusDialog(QDialog):
         )
         
         self.advanced_tab_widget.load_config(config)
+        self._load_bulk_table_prefs(config)
         self.locked_deck_name = config.get("locked_deck_name")
 
         # Load new importer settings
@@ -200,6 +275,8 @@ class CSVImportPlusDialog(QDialog):
         config[CONFIG_KEY_CONFIRM_CLIPBOARD_QUICK_IMPORT] = self.confirm_clipboard_quick_import
         config[CONFIG_KEY_ALLOW_ANY_CLIPBOARD_QUICK_IMPORT] = self.allow_any_clipboard_quick_import
         
+        self._bulk_table_config_updates(config)
+
         # Save new importer settings
         config["allow_html"] = self.allow_html_check.isChecked()
         config["existing_notes_index"] = self.existing_notes_combo.currentIndex()
@@ -213,6 +290,261 @@ class CSVImportPlusDialog(QDialog):
             config.pop("saved_history", None)
 
         mw.addonManager.writeConfig(self._get_config_name(), config)
+
+    # -------------------- Bulk table sort / column layout --------------------
+    def _bulk_header(self):
+        try:
+            return self.import_tab_widget.bulk_table.horizontalHeader()
+        except Exception:
+            return None
+
+    def _current_bulk_column_order(self):
+        header = self._bulk_header()
+        if header is None:
+            return list(BULK_COLUMN_KEYS)
+        order = []
+        for visual in range(header.count()):
+            logical = header.logicalIndex(visual)
+            if 0 <= logical < len(BULK_COLUMN_KEYS):
+                order.append(BULK_COLUMN_KEYS[logical])
+        for key in BULK_COLUMN_KEYS:
+            if key not in order:
+                order.append(key)
+        return order
+
+    def _current_bulk_column_widths(self):
+        header = self._bulk_header()
+        if header is None:
+            return dict(BULK_DEFAULT_COLUMN_WIDTHS)
+        return {
+            key: int(header.sectionSize(BULK_COLUMN_INDEX[key]))
+            for key in BULK_COLUMN_KEYS
+        }
+
+    def _bulk_table_config_updates(self, config):
+        """Write the current bulk-table sort/order/widths into *config*."""
+        try:
+            config[CONFIG_KEY_BULK_SORT_COLUMN] = self.bulk_sort_column
+            config[CONFIG_KEY_BULK_SORT_ORDER] = self.bulk_sort_order
+            config[CONFIG_KEY_BULK_COLUMN_ORDER] = self._current_bulk_column_order()
+            config[CONFIG_KEY_BULK_COLUMN_WIDTHS] = self._current_bulk_column_widths()
+        except Exception:
+            pass
+        return config
+
+    def _save_bulk_table_prefs(self):
+        if getattr(self, "_restoring_bulk_table", False):
+            return
+        try:
+            config = mw.addonManager.getConfig(self._get_config_name()) or {}
+        except Exception:
+            return
+        self._bulk_table_config_updates(config)
+        try:
+            mw.addonManager.writeConfig(self._get_config_name(), config)
+        except Exception:
+            pass
+
+    def _schedule_bulk_table_save(self):
+        if getattr(self, "_restoring_bulk_table", False):
+            return
+        try:
+            self._bulk_header_save_timer.start(250)
+        except Exception:
+            self._save_bulk_table_prefs()
+
+    @staticmethod
+    def _normalise_bulk_column_key(value):
+        if isinstance(value, str) and value in BULK_COLUMN_INDEX:
+            return value
+        if isinstance(value, int) and 0 <= value < len(BULK_COLUMN_KEYS):
+            return BULK_COLUMN_KEYS[value]
+        return None
+
+    @staticmethod
+    def _normalise_sort_order(value):
+        if isinstance(value, int):
+            return "desc" if value == 1 else "asc"
+        text = str(value or "").strip().lower()
+        if text in ("desc", "descending", "1", "reverse"):
+            return "desc"
+        return "asc"
+
+    def _load_bulk_table_prefs(self, config):
+        """Restore bulk-table sort, column order and widths from *config*."""
+        header = self._bulk_header()
+        if header is None or not isinstance(config, dict):
+            return
+        sort_column = self._normalise_bulk_column_key(
+            config.get(CONFIG_KEY_BULK_SORT_COLUMN)
+        )
+        if sort_column == "actions":
+            sort_column = None
+        self.bulk_sort_column = sort_column
+        self.bulk_sort_order = self._normalise_sort_order(
+            config.get(CONFIG_KEY_BULK_SORT_ORDER, "asc")
+        )
+
+        saved_order = []
+        raw_order = config.get(CONFIG_KEY_BULK_COLUMN_ORDER) or []
+        if isinstance(raw_order, (list, tuple)):
+            for value in raw_order:
+                key = self._normalise_bulk_column_key(value)
+                if key and key not in saved_order:
+                    saved_order.append(key)
+        for key in BULK_COLUMN_KEYS:
+            if key not in saved_order:
+                saved_order.append(key)
+
+        saved_widths = {}
+        raw_widths = config.get(CONFIG_KEY_BULK_COLUMN_WIDTHS)
+        if isinstance(raw_widths, dict):
+            for key, value in raw_widths.items():
+                norm_key = self._normalise_bulk_column_key(key)
+                try:
+                    width = int(value)
+                except Exception:
+                    continue
+                if norm_key and width >= 20:
+                    saved_widths[norm_key] = min(width, 4000)
+        elif isinstance(raw_widths, (list, tuple)):
+            for idx, value in enumerate(raw_widths[: len(BULK_COLUMN_KEYS)]):
+                try:
+                    width = int(value)
+                except Exception:
+                    continue
+                if width >= 20:
+                    saved_widths[BULK_COLUMN_KEYS[idx]] = min(width, 4000)
+
+        self._restoring_bulk_table = True
+        header.blockSignals(True)
+        try:
+            # Column order: move each logical section to its saved visual slot.
+            for visual, key in enumerate(saved_order):
+                logical = BULK_COLUMN_INDEX[key]
+                current_visual = header.visualIndex(logical)
+                if current_visual != visual and current_visual >= 0:
+                    header.moveSection(current_visual, visual)
+            for key, width in saved_widths.items():
+                header.resizeSection(BULK_COLUMN_INDEX[key], width)
+            if self.bulk_sort_column:
+                header.setSortIndicator(
+                    BULK_COLUMN_INDEX[self.bulk_sort_column],
+                    Qt.SortOrder.DescendingOrder
+                    if self.bulk_sort_order == "desc"
+                    else Qt.SortOrder.AscendingOrder,
+                )
+            else:
+                header.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+        except Exception:
+            pass
+        finally:
+            header.blockSignals(False)
+            self._restoring_bulk_table = False
+
+    def on_bulk_header_clicked(self, logical_index):
+        if not isinstance(logical_index, int) or not (
+            0 <= logical_index < len(BULK_COLUMN_KEYS)
+        ):
+            return
+        key = BULK_COLUMN_KEYS[logical_index]
+        if key == "actions":
+            # Keep the previous sort indicator when the Actions header is clicked.
+            self._restore_bulk_sort_indicator()
+            return
+        if self.bulk_sort_column == key:
+            self.bulk_sort_order = "desc" if self.bulk_sort_order == "asc" else "asc"
+        else:
+            self.bulk_sort_column = key
+            self.bulk_sort_order = "asc"
+        self._restore_bulk_sort_indicator()
+        self._apply_bulk_sort()
+        self.refresh_bulk_table_from_details()
+        self._save_bulk_table_prefs()
+
+    def _restore_bulk_sort_indicator(self):
+        header = self._bulk_header()
+        if header is None:
+            return
+        try:
+            if self.bulk_sort_column:
+                header.blockSignals(True)
+                header.setSortIndicator(
+                    BULK_COLUMN_INDEX[self.bulk_sort_column],
+                    Qt.SortOrder.DescendingOrder
+                    if self.bulk_sort_order == "desc"
+                    else Qt.SortOrder.AscendingOrder,
+                )
+                header.blockSignals(False)
+            else:
+                header.blockSignals(True)
+                header.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+                header.blockSignals(False)
+        except Exception:
+            pass
+
+    def _clear_bulk_sort(self):
+        """Clear sorting (e.g. after a manual row drag) and persist that."""
+        self.bulk_sort_column = None
+        self.bulk_sort_order = "asc"
+        self._restore_bulk_sort_indicator()
+        self._save_bulk_table_prefs()
+
+    def on_bulk_section_resized(self, logical_index, old_size, new_size):
+        if not getattr(self, "_restoring_bulk_table", False):
+            self._schedule_bulk_table_save()
+
+    def on_bulk_section_moved(self, logical_index, old_visual_index, new_visual_index):
+        if not getattr(self, "_restoring_bulk_table", False):
+            self._schedule_bulk_table_save()
+
+    def _bulk_sort_value(self, details, key):
+        path = details.get("path", "")
+        if key == "name":
+            return os.path.basename(path).lower()
+        if key == "date_created":
+            ts = details.get("created_ts")
+            if ts is None:
+                ts = details.get("created")
+            if ts is None:
+                ts = file_created_timestamp(path) if path else 0.0
+            try:
+                return float(ts)
+            except Exception:
+                return 0.0
+        if key == "delimiter":
+            delim = details.get("delimiter", ",")
+            try:
+                return detector.get_delimiter_name(delim).lower()
+            except Exception:
+                return str(delim).lower()
+        if key == "notetype":
+            model_idx = details.get("model_idx")
+            if model_idx is not None and 0 <= model_idx < len(self.model_infos):
+                return self.model_infos[model_idx].name.lower()
+            return ""
+        if key == "rows":
+            try:
+                return int(details.get("rows_count", 0))
+            except Exception:
+                return 0
+        if key == "status":
+            return str(details.get("status", "Ready")).lower()
+        return os.path.basename(path).lower()
+
+    def _apply_bulk_sort(self):
+        """Sort bulk_file_details (and file_paths) by the persisted sort."""
+        if not self.bulk_sort_column or not getattr(self, "bulk_file_details", None):
+            return False
+        key = self.bulk_sort_column
+        if key not in BULK_SORTABLE_KEYS:
+            return False
+        self.bulk_file_details.sort(
+            key=lambda d: self._bulk_sort_value(d, key),
+            reverse=(self.bulk_sort_order == "desc"),
+        )
+        self.file_paths = [d["path"] for d in self.bulk_file_details]
+        return True
 
     def save_history_if_needed(self):
         if hasattr(self, "remember_history_check") and self.remember_history_check.isChecked():
@@ -272,8 +604,12 @@ class CSVImportPlusDialog(QDialog):
                 pass
 
     def load_file_from_path(self, path: str):
+        # Explicit open (Browse… button / explicit file open): the normal
+        # single-file text-editor UI, where the user can also paste text.
+        # Drag-and-drop goes through load_files() instead (bulk table).
         self.file_path = path
         self.file_paths = []
+        self.bulk_file_details = []
         self.file_edit.setText(path)
         try:
             mw.pm.profile[PROFILE_KEY_LAST_DIR] = os.path.dirname(path)
@@ -302,41 +638,62 @@ class CSVImportPlusDialog(QDialog):
         self.on_content_changed()
 
     def load_files(self, paths):
+        # Bulk-table loading: used for every drag-and-drop (even one file)
+        # and for explicitly opening multiple files.
         if not paths:
             return
-        
-        if len(paths) == 1:
-            self.load_file_from_path(paths[0])
+
+        # De-duplicate while preserving order.
+        unique_paths = []
+        for p in paths:
+            if p not in unique_paths:
+                unique_paths.append(p)
+        if not unique_paths:
+            return
+
+        # One or more files: always show the bulk table (index 1), so a
+        # single drag-and-dropped CSV gets the same table UI as many.
+        self.file_path = ""
+        self.file_paths = list(unique_paths)
+        if len(unique_paths) == 1:
+            self.file_edit.setText(unique_paths[0])
         else:
-            self.file_path = ""
-            self.file_paths = list(paths)
-            self.file_edit.setText(f"{len(paths)} files selected")
-            self.import_tab_widget.content_stack.setCurrentIndex(1)
-            self.import_tab_widget.paste_clipboard_btn.setEnabled(False)
-            self.import_tab_widget.quick_clipboard_btn.setEnabled(False)
-            self.import_tab_widget.content_header_label.setText("Files to import:")
-            self.import_tab_widget.remove_btn.setVisible(True)
-            self.import_tab_widget.paste_clipboard_btn.setVisible(False)
-            self.import_tab_widget.quick_clipboard_btn.setVisible(False)
-            self.import_tab_widget.quick_btn.setText("Quick Import All")
-            self.import_tab_widget.anki_btn.setVisible(False)
-            
-            # Clear pasted text in editor
-            self.csv_text.clear()
-            
-            # Populate bulk table
-            self.populate_bulk_table()
-            self.on_content_changed()
+            self.file_edit.setText(f"{len(unique_paths)} files selected")
+        try:
+            mw.pm.profile[PROFILE_KEY_LAST_DIR] = os.path.dirname(unique_paths[0])
+        except Exception:
+            pass
+
+        self.import_tab_widget.content_stack.setCurrentIndex(1)
+        self.import_tab_widget.paste_clipboard_btn.setEnabled(False)
+        self.import_tab_widget.quick_clipboard_btn.setEnabled(False)
+        self.import_tab_widget.content_header_label.setText("Files to import:")
+        self.import_tab_widget.remove_btn.setVisible(True)
+        self.import_tab_widget.paste_clipboard_btn.setVisible(False)
+        self.import_tab_widget.quick_clipboard_btn.setVisible(False)
+        self.import_tab_widget.quick_btn.setText(
+            "Quick Import All" if len(unique_paths) > 1 else "Quick Import"
+        )
+        self.import_tab_widget.anki_btn.setVisible(False)
+
+        # Clear pasted text in editor
+        self.csv_text.clear()
+
+        if len(unique_paths) == 1:
+            # Prefill subdeck name from filename (as the old single-file UI did)
+            base = os.path.splitext(os.path.basename(unique_paths[0]))[0]
+            self.subdeck_edit.setText(base)
+
+        self.select_active_deck()
+        # Populate bulk table (applies any remembered sort order)
+        self.populate_bulk_table()
+        self.on_content_changed()
 
     def populate_bulk_table(self):
-        self.import_tab_widget.bulk_table.setRowCount(0)
-        self.import_tab_widget.bulk_table.setRowCount(len(self.file_paths))
-        
         self.bulk_file_details = []
-        
-        for row_idx, path in enumerate(self.file_paths):
-            filename = os.path.basename(path)
-            
+
+        for path in self.file_paths:
+
             # Read file content
             content = ""
             for enc in ("utf-8", "utf-8-sig"):
@@ -380,16 +737,36 @@ class CSVImportPlusDialog(QDialog):
                 if best_idx is not None:
                     model_idx = best_idx
             
+            created_ts = file_created_timestamp(path)
             self.bulk_file_details.append({
                 "path": path,
                 "content": content,
                 "delimiter": delimiter,
                 "model_idx": model_idx,
                 "rows_count": rows_count,
-                "selected_delim_idx": 0
+                "selected_delim_idx": 0,
+                "created_ts": created_ts,
+                "created": created_ts,
+                "date_created": created_ts,
+                "status": "Ready",
             })
-            
-            self.setup_bulk_table_row(row_idx, filename, path, content, delimiter, model_idx, rows_count)
+
+        # Apply the remembered/current sort before building rows so the
+        # table (and a subsequent bulk import) follows it for the next load.
+        self._apply_bulk_sort()
+
+        self.import_tab_widget.bulk_table.setRowCount(0)
+        self.import_tab_widget.bulk_table.setRowCount(len(self.bulk_file_details))
+        for row_idx, details in enumerate(self.bulk_file_details):
+            self.setup_bulk_table_row(
+                row_idx,
+                os.path.basename(details["path"]),
+                details["path"],
+                details["content"],
+                details["delimiter"],
+                details["model_idx"],
+                details["rows_count"],
+            )
 
     def refresh_bulk_table_from_details(self):
         self.import_tab_widget.bulk_table.setRowCount(0)
@@ -407,13 +784,30 @@ class CSVImportPlusDialog(QDialog):
 
     def setup_bulk_table_row(self, row_idx, filename, path, content, delimiter, model_idx, rows_count):
         table = self.import_tab_widget.bulk_table
-        
+        details = {}
+        if 0 <= row_idx < len(getattr(self, "bulk_file_details", [])):
+            details = self.bulk_file_details[row_idx]
+
         # 1. File Name
         item_name = QTableWidgetItem(filename)
         item_name.setToolTip(path)
         item_name.setFlags(item_name.flags() & ~Qt.ItemFlag.ItemIsEditable)
-        table.setItem(row_idx, 0, item_name)
-        
+        table.setItem(row_idx, COL_NAME, item_name)
+
+        # 1b. Date Created (file timestamp; also kept as sortable UserRole data)
+        created_ts = details.get("created_ts", details.get("date_created"))
+        if created_ts is None:
+            created_ts = file_created_timestamp(path)
+        try:
+            created_ts = float(created_ts)
+        except Exception:
+            created_ts = 0.0
+        item_date = QTableWidgetItem(format_created_timestamp(created_ts))
+        item_date.setToolTip(format_created_timestamp(created_ts) or path)
+        item_date.setData(Qt.ItemDataRole.UserRole, created_ts)
+        item_date.setFlags(item_date.flags() & ~Qt.ItemFlag.ItemIsEditable)
+        table.setItem(row_idx, COL_DATE_CREATED, item_date)
+
         # 2. Delimiter Combo
         delim_combo = QComboBox()
         delim_combo.addItems([
@@ -426,7 +820,7 @@ class CSVImportPlusDialog(QDialog):
         selected_delim_idx = self.bulk_file_details[row_idx].get("selected_delim_idx", 0)
         delim_combo.setCurrentIndex(selected_delim_idx)
         delim_combo.currentIndexChanged.connect(lambda idx, r=row_idx: self.on_row_delimiter_changed(r, idx))
-        table.setCellWidget(row_idx, 1, delim_combo)
+        table.setCellWidget(row_idx, COL_DELIMITER, delim_combo)
         
         # 3. Note Type Combo
         model_combo = QComboBox()
@@ -441,17 +835,18 @@ class CSVImportPlusDialog(QDialog):
             model_combo.setCurrentIndex(0)
             
         model_combo.currentIndexChanged.connect(lambda idx, r=row_idx: self.on_row_model_changed(r, idx))
-        table.setCellWidget(row_idx, 2, model_combo)
-        
+        table.setCellWidget(row_idx, COL_NOTETYPE, model_combo)
+
         # 4. Rows Count
         item_rows = QTableWidgetItem(str(rows_count))
+        item_rows.setData(Qt.ItemDataRole.UserRole, rows_count)
         item_rows.setFlags(item_rows.flags() & ~Qt.ItemFlag.ItemIsEditable)
-        table.setItem(row_idx, 3, item_rows)
-        
+        table.setItem(row_idx, COL_ROWS, item_rows)
+
         # 5. Status
-        item_status = QTableWidgetItem("Ready")
+        item_status = QTableWidgetItem(str(details.get("status") or "Ready"))
         item_status.setFlags(item_status.flags() & ~Qt.ItemFlag.ItemIsEditable)
-        table.setItem(row_idx, 4, item_status)
+        table.setItem(row_idx, COL_STATUS, item_status)
         
         # 6. Actions Widget (Remove button)
         actions_widget = QWidget()
@@ -459,16 +854,18 @@ class CSVImportPlusDialog(QDialog):
         actions_layout.setContentsMargins(2, 2, 2, 2)
         actions_layout.setSpacing(4)
         
-        remove_btn = QPushButton("✖")
+        # Plain text label (not a symbol glyph like "✖", which renders as a
+        # blank box on fonts that lack that glyph).
+        remove_btn = QPushButton("Remove")
         remove_btn.setToolTip("Remove file")
-        remove_btn.setFixedSize(24, 24)
+        remove_btn.setMinimumWidth(64)
         remove_btn.setStyleSheet("color: red; font-weight: bold;")
         remove_btn.clicked.connect(lambda _, r=row_idx: self.remove_bulk_file(r))
         
         actions_layout.addWidget(remove_btn)
         actions_layout.addStretch()
-        
-        table.setCellWidget(row_idx, 5, actions_widget)
+
+        table.setCellWidget(row_idx, COL_ACTIONS, actions_widget)
 
     def on_row_delimiter_changed(self, row_idx, combo_idx):
         if 0 <= row_idx < len(self.bulk_file_details):
@@ -500,9 +897,10 @@ class CSVImportPlusDialog(QDialog):
             details["rows_count"] = rows_count
             
             # Update rows count item in table
-            item_rows = self.import_tab_widget.bulk_table.item(row_idx, 3)
+            item_rows = self.import_tab_widget.bulk_table.item(row_idx, COL_ROWS)
             if item_rows:
                 item_rows.setText(str(rows_count))
+                item_rows.setData(Qt.ItemDataRole.UserRole, rows_count)
 
     def on_row_model_changed(self, row_idx, combo_idx):
         if 0 <= row_idx < len(self.bulk_file_details):
@@ -521,7 +919,10 @@ class CSVImportPlusDialog(QDialog):
             
             details = self.bulk_file_details.pop(src_row)
             self.bulk_file_details.insert(dest_row, details)
-            
+
+            # A manual row drag defines its own order, so any column sort
+            # no longer applies (refreshing must not re-sort it away).
+            self._clear_bulk_sort()
             self.refresh_bulk_table_from_details()
 
     def remove_bulk_file(self, row_idx):
@@ -565,7 +966,13 @@ class CSVImportPlusDialog(QDialog):
         except Exception:
             pass
 
-        self.load_files(paths)
+        # Explicit open: one file -> normal text-editor UI (paste/import as
+        # before); multiple files -> bulk table. Drag-and-drop always uses
+        # the bulk table, even for a single file (see load_files).
+        if len(paths) == 1:
+            self.load_file_from_path(paths[0])
+        else:
+            self.load_files(paths)
 
     def read_file_text(self) -> str:
         if not self.file_path:
@@ -591,6 +998,12 @@ class CSVImportPlusDialog(QDialog):
             return paste
         if self.file_path:
             return self.read_file_text().strip()
+        if getattr(self, "file_paths", None):
+            # Files (including a single dragged-dropped file) live in the bulk
+            # table now; preview/mapping helpers use the first listed file.
+            details = getattr(self, "bulk_file_details", [])
+            if details:
+                return str(details[0].get("content", "")).strip()
         return ""
 
     def schedule_content_changed(self):
@@ -1051,10 +1464,12 @@ class CSVImportPlusDialog(QDialog):
             model_idx = details["model_idx"]
             
             if model_idx is None:
-                self.import_tab_widget.bulk_table.setItem(idx, 4, QTableWidgetItem("Failed: No note type selected/picked"))
+                details["status"] = "Failed: No note type selected/picked"
+                self.import_tab_widget.bulk_table.setItem(idx, COL_STATUS, QTableWidgetItem(details["status"]))
                 continue
-                
-            self.import_tab_widget.bulk_table.setItem(idx, 4, QTableWidgetItem("Importing..."))
+
+            details["status"] = "Importing..."
+            self.import_tab_widget.bulk_table.setItem(idx, COL_STATUS, QTableWidgetItem(details["status"]))
             QApplication.processEvents()
             
             dummy_deck_combo = DummyWidget(_index=deck_idx, _text=self.deck_combo.currentText())
@@ -1104,11 +1519,14 @@ class CSVImportPlusDialog(QDialog):
                     total_skipped += res["skipped_empty"]
                     success_count += 1
                     status_text = f"✓ Added: {res['added']}, Updated: {res['updated']}"
-                    self.import_tab_widget.bulk_table.setItem(idx, 4, QTableWidgetItem(status_text))
+                    details["status"] = status_text
+                    self.import_tab_widget.bulk_table.setItem(idx, COL_STATUS, QTableWidgetItem(status_text))
                 else:
-                    self.import_tab_widget.bulk_table.setItem(idx, 4, QTableWidgetItem("⚠ Failed"))
+                    details["status"] = "⚠ Failed"
+                    self.import_tab_widget.bulk_table.setItem(idx, COL_STATUS, QTableWidgetItem(details["status"]))
             except Exception as e:
-                self.import_tab_widget.bulk_table.setItem(idx, 4, QTableWidgetItem(f"⚠ Error: {str(e)}"))
+                details["status"] = f"⚠ Error: {str(e)}"
+                self.import_tab_widget.bulk_table.setItem(idx, COL_STATUS, QTableWidgetItem(details["status"]))
             
             self.progress_bar.setValue(idx + 1)
             QApplication.processEvents()

@@ -58,16 +58,16 @@ class OverviewDragDropFilter(QObject):
                     if path.lower().endswith(('.csv', '.txt', '.tsv')):
                         valid_paths.append(path)
                 if valid_paths:
-                    if len(valid_paths) == 1:
-                        show_csv_import_plus_dialog(file_path=valid_paths[0])
-                    else:
-                        show_csv_import_plus_bulk_dialog(file_paths=valid_paths)
+                    # Even a single dropped file uses the bulk-table UI.
+                    show_csv_import_plus_bulk_dialog(file_paths=valid_paths)
                     event.acceptProposedAction()
                     return True
         return super().eventFilter(obj, event)
 
 
 def show_csv_import_plus_dialog(tab_index=None, file_path=None, pasted_text=None):
+    # Explicit open (menu / file_path argument): normal text-editor UI.
+    # Drag-and-drop goes through show_csv_import_plus_bulk_dialog instead.
     dialog = getattr(mw, "csv_import_plus_dialog", None)
     if dialog and dialog.isVisible():
         if tab_index is not None:

@@ -2,6 +2,14 @@
 
 All notable changes to this project will be documented in this file.
 
+### [3.5.0] - 2026-12-12
+
+- **Added**: Clicking a bulk-import table header (File Name, Date Created, Delimiter, Note Type, Rows, Status) sorts by that column; clicking again reverses the order. The sort column and direction are remembered across imports and Anki restarts.
+- **Added**: **Date Created** column (file timestamp) to the bulk-import table.
+- **Added**: Bulk-import columns can be resized and dragged to a new position; widths and order are remembered across Anki restarts.
+- **Changed**: Dragging and dropping a single CSV file (onto the deck overview, the dialog, the CSV editor, or the table) now shows the bulk-import table; explicitly opening one file with Browse… still uses the normal text-editor UI where text can be pasted.
+- **Fixed**: Bulk-table row **Remove** button now shows a text label (the previous symbol-only button rendered blank on some fonts).
+
 ### [3.4.0] - 2026-07-17
 
 - **Added**: Drag-and-drop row reordering in the bulk files import list.

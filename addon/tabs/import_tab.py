@@ -24,6 +24,84 @@ from aqt.qt import (
     QProgressBar,
 )
 
+# Logical bulk-table columns. Logical indices are stable even when the user
+# drags a header section to a new visual position, so all code should refer
+# to columns through BULK_COLUMN_INDEX rather than visual positions.
+BULK_COLUMNS = [
+    ("name", "File Name"),
+    ("date_created", "Date Created"),
+    ("delimiter", "Delimiter"),
+    ("notetype", "Note Type"),
+    ("rows", "Rows"),
+    ("status", "Status"),
+    ("actions", "Actions"),
+]
+BULK_COLUMN_KEYS = [key for key, _label in BULK_COLUMNS]
+BULK_COLUMN_LABELS = [label for _key, label in BULK_COLUMNS]
+BULK_COLUMN_INDEX = {key: idx for idx, key in enumerate(BULK_COLUMN_KEYS)}
+BULK_SORTABLE_KEYS = [key for key in BULK_COLUMN_KEYS if key != "actions"]
+BULK_DEFAULT_COLUMN_WIDTHS = {
+    "name": 210,
+    "date_created": 155,
+    "delimiter": 135,
+    "notetype": 170,
+    "rows": 70,
+    "status": 190,
+    "actions": 84,
+}
+
+COL_NAME = BULK_COLUMN_INDEX["name"]
+COL_DATE_CREATED = BULK_COLUMN_INDEX["date_created"]
+COL_DELIMITER = BULK_COLUMN_INDEX["delimiter"]
+COL_NOTETYPE = BULK_COLUMN_INDEX["notetype"]
+COL_ROWS = BULK_COLUMN_INDEX["rows"]
+COL_STATUS = BULK_COLUMN_INDEX["status"]
+COL_ACTIONS = BULK_COLUMN_INDEX["actions"]
+
+
+def _valid_paths_from_mime(mime_data):
+    paths = []
+    if mime_data is not None and mime_data.hasUrls():
+        for url in mime_data.urls():
+            path = url.toLocalFile()
+            if path and path.lower().endswith(('.csv', '.txt', '.tsv')):
+                paths.append(path)
+    return paths
+
+
+def _forward_file_drop(dialog, event):
+    """Route an external file drop to the dialog's bulk-table loader."""
+    paths = _valid_paths_from_mime(event.mimeData())
+    if paths and dialog is not None and hasattr(dialog, "handle_dropped_file_paths"):
+        dialog.handle_dropped_file_paths(paths)
+        event.acceptProposedAction()
+        return True
+    return False
+
+
+class FileDropTextEdit(QPlainTextEdit):
+    """CSV editor that forwards dropped files to the bulk table.
+
+    Without this, dropping a file onto the (large) editor area never reaches
+    the dialog's dropEvent and the file doesn't get the bulk-table UI.
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.dialog = None
+
+    def dragEnterEvent(self, event):
+        if _valid_paths_from_mime(event.mimeData()):
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dropEvent(self, event):
+        if _forward_file_drop(self.dialog, event):
+            return
+        super().dropEvent(event)
+
+
 class ReorderableTableWidget(QTableWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -35,6 +113,12 @@ class ReorderableTableWidget(QTableWidget):
         self.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.dialog = None
+
+    def dragEnterEvent(self, event):
+        if event.source() != self and _valid_paths_from_mime(event.mimeData()):
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
 
     def dropEvent(self, event):
         if event.source() == self:
@@ -55,6 +139,9 @@ class ReorderableTableWidget(QTableWidget):
                 event.accept()
             else:
                 super().dropEvent(event)
+        elif _forward_file_drop(self.dialog, event):
+            # External file(s) dropped on the table: add to the bulk list.
+            return
         else:
             super().dropEvent(event)
 
@@ -101,6 +188,7 @@ class ImportTab(QWidget):
 
         self.file_edit = QLineEdit()
         self.file_edit.setReadOnly(True)
+        self.file_edit.setAcceptDrops(False)
         self.file_edit.setPlaceholderText("No file selected…")
 
         self.browse_btn = QPushButton("Browse…")
@@ -136,7 +224,8 @@ class ImportTab(QWidget):
         
         self.content_stack = QStackedWidget(self)
         
-        self.csv_text = QPlainTextEdit()
+        self.csv_text = FileDropTextEdit()
+        self.csv_text.dialog = self.dialog
         self.csv_text.setPlaceholderText(
             "Paste CSV here...\n\n"
             "#notetype:Basic\n"
@@ -152,16 +241,28 @@ class ImportTab(QWidget):
         
         self.bulk_table = ReorderableTableWidget()
         self.bulk_table.dialog = self.dialog
-        self.bulk_table.setColumnCount(6)
-        self.bulk_table.setHorizontalHeaderLabels([
-            "File Name", "Delimiter", "Note Type", "Rows", "Status", "Actions"
-        ])
-        self.bulk_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        self.bulk_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        self.bulk_table.horizontalHeader().setSectionResizeMode(2, QHeaderView.ResizeMode.ResizeToContents)
-        self.bulk_table.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.ResizeToContents)
-        self.bulk_table.horizontalHeader().setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
-        self.bulk_table.horizontalHeader().setSectionResizeMode(5, QHeaderView.ResizeMode.ResizeToContents)
+        self.bulk_table.setColumnCount(len(BULK_COLUMNS))
+        self.bulk_table.setHorizontalHeaderLabels(BULK_COLUMN_LABELS)
+        bulk_header = self.bulk_table.horizontalHeader()
+        # Clicking a header sorts by that column; columns can be dragged to a
+        # new position and resized by dragging a boundary (Interactive).
+        # The dialog persists sort/width/order (see dialog.load_config).
+        bulk_header.setSectionsClickable(True)
+        bulk_header.setSectionsMovable(True)
+        bulk_header.setMinimumSectionSize(30)
+        if hasattr(bulk_header, "setSortIndicatorShown"):
+            bulk_header.setSortIndicatorShown(True)
+        elif hasattr(bulk_header, "setSortIndicatorVisible"):
+            bulk_header.setSortIndicatorVisible(True)
+        if hasattr(bulk_header, "setSortIndicatorClearable"):
+            bulk_header.setSortIndicatorClearable(False)
+        bulk_header.setSortIndicator(-1, Qt.SortOrder.AscendingOrder)
+        for idx, key in enumerate(BULK_COLUMN_KEYS):
+            bulk_header.setSectionResizeMode(idx, QHeaderView.ResizeMode.Interactive)
+            bulk_header.resizeSection(idx, BULK_DEFAULT_COLUMN_WIDTHS.get(key, 120))
+        bulk_header.sectionClicked.connect(self.on_bulk_header_clicked)
+        bulk_header.sectionResized.connect(self.on_bulk_section_resized)
+        bulk_header.sectionMoved.connect(self.on_bulk_section_moved)
         self.bulk_table.setAlternatingRowColors(True)
         self.bulk_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.content_stack.addWidget(self.bulk_table)
@@ -404,3 +505,17 @@ class ImportTab(QWidget):
     def on_remove_selected(self):
         if hasattr(self.dialog, "remove_selected_files"):
             self.dialog.remove_selected_files()
+
+    def on_bulk_header_clicked(self, logical_index):
+        if hasattr(self.dialog, "on_bulk_header_clicked"):
+            self.dialog.on_bulk_header_clicked(logical_index)
+
+    def on_bulk_section_resized(self, logical_index, old_size, new_size):
+        if hasattr(self.dialog, "on_bulk_section_resized"):
+            self.dialog.on_bulk_section_resized(logical_index, old_size, new_size)
+
+    def on_bulk_section_moved(self, logical_index, old_visual_index, new_visual_index):
+        if hasattr(self.dialog, "on_bulk_section_moved"):
+            self.dialog.on_bulk_section_moved(
+                logical_index, old_visual_index, new_visual_index
+            )

@@ -278,12 +278,22 @@ class TestImporterFunctional(unittest.TestCase):
         dialog = CSVImportPlusDialog(None)
         dialog.header_check.setChecked(True)
         
-        # Load the file
+        # Load the file via load_files (the drag-and-drop path)
         dialog.load_files([file_path])
-        
-        # Verify it's in single-file mode
-        self.assertEqual(dialog.file_path, file_path)
-        self.assertEqual(len(dialog.file_paths), 0)
+
+        # Drag-and-drop of a single file uses the bulk-table UI
+        self.assertEqual(dialog.file_paths, [file_path])
+        self.assertEqual(dialog.file_path, "")
+        self.assertEqual(dialog.import_tab_widget.content_stack.currentIndex(), 1)
+        self.assertEqual(dialog.import_tab_widget.bulk_table.rowCount(), 1)
+        self.assertEqual(dialog.import_tab_widget.bulk_table.columnCount(), 7)
+        self.assertEqual(
+            dialog.import_tab_widget.bulk_table.horizontalHeaderItem(1).text(),
+            "Date Created",
+        )
+        self.assertTrue(
+            dialog.import_tab_widget.bulk_table.item(0, 1).text()
+        )
         
         # Run import
         dialog.do_import()
@@ -295,6 +305,91 @@ class TestImporterFunctional(unittest.TestCase):
         self.assertEqual(notes[0].fields[0], "MyFrontVal")
         self.assertEqual(notes[0].fields[1], "MyBackVal")
         
+        dialog.accept()
+
+    def test_explicit_open_single_file_uses_text_editor(self):
+        # Browse…/explicit open of one file: normal text-editor (paste) UI,
+        # and importing from it works as before.
+        file_path = os.path.join(self.temp_dir, "explicit.csv")
+        with open(file_path, "w", encoding="utf-8") as f:
+            f.write("Front,Back\nExpFront,ExpBack")
+
+        import aqt
+        aqt.mw.addonManager = types.SimpleNamespace(
+            getConfig=lambda *args: {},
+            writeConfig=lambda *args: None,
+            addonFromModule=lambda *args: "csv_import_plus_dev",
+            addonMeta=lambda *args: {},
+        )
+        import addon.dialog as dialog_mod
+        dialog_mod.mw = aqt.mw
+
+        from addon.dialog import CSVImportPlusDialog
+        dialog = CSVImportPlusDialog(None)
+        dialog.header_check.setChecked(True)
+        dialog.load_file_from_path(file_path)
+
+        self.assertEqual(dialog.file_path, file_path)
+        self.assertEqual(dialog.file_paths, [])
+        self.assertEqual(dialog.import_tab_widget.content_stack.currentIndex(), 0)
+        # Dialog itself is not shown in tests, so check hidden state directly.
+        self.assertFalse(dialog.import_tab_widget.paste_clipboard_btn.isHidden())
+        self.assertFalse(dialog.import_tab_widget.anki_btn.isHidden())
+
+        dialog.do_import()
+        notes = [self.col.get_note(nid) for nid in self.col.find_notes("")]
+        self.assertEqual(len(notes), 1)
+        self.assertEqual(notes[0].fields, ["ExpFront", "ExpBack"])
+        dialog.accept()
+
+    def test_drop_single_file_on_editor_uses_table(self):
+        # Drag-and-drop (here: dropped onto the CSV editor widget) of one
+        # file triggers the bulk-table UI.
+        file_path = os.path.join(self.temp_dir, "dropped.csv")
+        with open(file_path, "w", encoding="utf-8") as f:
+            f.write("Front,Back\nDropFront,DropBack")
+
+        import aqt
+        aqt.mw.addonManager = types.SimpleNamespace(
+            getConfig=lambda *args: {},
+            writeConfig=lambda *args: None,
+            addonFromModule=lambda *args: "csv_import_plus_dev",
+            addonMeta=lambda *args: {},
+        )
+        import addon.dialog as dialog_mod
+        dialog_mod.mw = aqt.mw
+
+        from aqt.qt import QApplication, QMimeData, QUrl, Qt
+        try:
+            from PyQt6.QtGui import QDragEnterEvent, QDropEvent
+            from PyQt6.QtCore import QPointF
+        except Exception:
+            from aqt.qt import QDragEnterEvent, QDropEvent, QPointF
+
+        from addon.dialog import CSVImportPlusDialog
+        dialog = CSVImportPlusDialog(None)
+        mime = QMimeData()
+        mime.setUrls([QUrl.fromLocalFile(file_path)])
+        enter = QDragEnterEvent(
+            QPointF(10, 10), Qt.DropAction.CopyAction, mime,
+            Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+        )
+        QApplication.sendEvent(dialog.csv_text, enter)
+        drop = QDropEvent(
+            QPointF(10, 10), Qt.DropAction.CopyAction, mime,
+            Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+        )
+        QApplication.sendEvent(dialog.csv_text, drop)
+
+        self.assertEqual(dialog.import_tab_widget.content_stack.currentIndex(), 1)
+        self.assertEqual(dialog.file_paths, [file_path])
+        self.assertEqual(dialog.import_tab_widget.bulk_table.rowCount(), 1)
+
+        # The per-row Remove button carries a visible text label.
+        from addon.tabs.import_tab import BULK_COLUMN_INDEX as CI
+        actions_widget = dialog.import_tab_widget.bulk_table.cellWidget(0, CI["actions"])
+        remove_btn = actions_widget.layout().itemAt(0).widget()
+        self.assertEqual(remove_btn.text(), "Remove")
         dialog.accept()
 
     def test_disable_auto_detection(self):
@@ -394,6 +489,98 @@ class TestImporterFunctional(unittest.TestCase):
 
         # Cleanup dialog
         dialog.accept()
+
+    def test_bulk_table_sort_date_and_layout_persist(self):
+        import aqt
+        import copy
+
+        from addon.tabs.import_tab import BULK_COLUMN_INDEX as CI
+
+        # Dict-backed config store: simulates addon config surviving a restart.
+        store = {}
+
+        def _get_config(_name=None):
+            return copy.deepcopy(store)
+
+        def _write_config(_name, cfg):
+            store.clear()
+            store.update(copy.deepcopy(cfg))
+
+        aqtmw = aqt.mw
+        aqtmw.addonManager = types.SimpleNamespace(
+            getConfig=_get_config,
+            writeConfig=_write_config,
+            addonFromModule=lambda *args: "csv_import_plus_dev",
+            addonMeta=lambda *args: {},
+        )
+
+        def mkfile(name, nrows, ts):
+            path = os.path.join(self.temp_dir, name)
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(
+                    "Front,Back\n"
+                    + "".join(f"F{name}{i},B{i}\n" for i in range(nrows))
+                )
+            os.utime(path, (ts, ts))
+            return path
+
+        base_ts = 1700000000
+        fb = mkfile("b.csv", 3, base_ts + 200)
+        fa = mkfile("a.csv", 1, base_ts + 300)
+        fc = mkfile("c.csv", 2, base_ts + 100)
+
+        from addon.dialog import CSVImportPlusDialog
+
+        dialog = CSVImportPlusDialog(None)
+        dialog.header_check.setChecked(True)
+        dialog.load_files([fb, fa, fc])
+
+        table = dialog.import_tab_widget.bulk_table
+        header = table.horizontalHeader()
+        names = lambda t: [
+            t.item(r, CI["name"]).text() for r in range(t.rowCount())
+        ]
+
+        self.assertEqual(names(table), ["b.csv", "a.csv", "c.csv"])
+        self.assertTrue(table.item(0, CI["date_created"]).text())
+
+        # Clicking "File Name" sorts ascending, clicking again descending.
+        header.sectionClicked.emit(CI["name"])
+        self.assertEqual(names(table), ["a.csv", "b.csv", "c.csv"])
+        header.sectionClicked.emit(CI["name"])
+        self.assertEqual(names(table), ["c.csv", "b.csv", "a.csv"])
+        self.assertEqual(store["bulk_table_sort_column"], "name")
+        self.assertEqual(store["bulk_table_sort_order"], "desc")
+
+        # Rows sorts numerically; Date Created sorts by file timestamp.
+        header.sectionClicked.emit(CI["rows"])
+        self.assertEqual(names(table), ["a.csv", "c.csv", "b.csv"])
+        header.sectionClicked.emit(CI["date_created"])
+        self.assertEqual(names(table), ["c.csv", "b.csv", "a.csv"])
+
+        # Resizing / moving a column and saving persists width and position.
+        header.resizeSection(CI["name"], 333)
+        header.moveSection(header.visualIndex(CI["name"]), 1)
+        dialog._save_bulk_table_prefs()
+        self.assertEqual(store["bulk_table_column_widths"]["name"], 333)
+        self.assertEqual(store["bulk_table_column_order"][1], "name")
+        dialog.accept()
+
+        # A new dialog (restart) restores sort, width and column position,
+        # and applies the remembered sort to the next load.
+        dialog2 = CSVImportPlusDialog(None)
+        header2 = dialog2.import_tab_widget.bulk_table.horizontalHeader()
+        self.assertEqual(header2.sortIndicatorSection(), CI["date_created"])
+        self.assertEqual(header2.sectionSize(CI["name"]), 333)
+        self.assertEqual(header2.logicalIndex(1), CI["name"])
+
+        dialog2.header_check.setChecked(True)
+        dialog2.load_files([fb, fa, fc])
+        self.assertEqual(
+            names(dialog2.import_tab_widget.bulk_table),
+            ["c.csv", "b.csv", "a.csv"],
+        )
+        dialog2.accept()
 
     def test_quick_import_clipboard_sequential_mapping(self):
         import aqt
