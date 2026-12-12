@@ -1,0 +1,75 @@
+name: Build and Upload to AnkiWeb
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Explicit version to build (optional, e.g. 3.5.0)"
+        required: false
+  push:
+    tags:
+      - "v*"
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Build .ankiaddon
+        run: |
+          if [ -n "${{ github.event.inputs.version }}" ]; then
+            python make_ankiaddon.py "${{ github.event.inputs.version }}"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF#refs/tags/v}"
+            python make_ankiaddon.py "$VERSION"
+          else
+            python make_ankiaddon.py
+          fi
+          # Normalize artifact name for downstream steps
+          mv *.ankiaddon csv_import_plus.ankiaddon
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ankiaddon
+          path: csv_import_plus.ankiaddon
+
+  upload:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout (for README description)
+        uses: actions/checkout@v4
+
+      - name: Download build artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ankiaddon
+          path: .
+
+      - name: Upload to AnkiWeb
+        uses: athulkrishna2015/ankiweb-api@main
+        with:
+          username: ${{ secrets.ANKIWEB_USERNAME }}
+          password: ${{ secrets.ANKIWEB_PASSWORD }}
+          addon-id: ${{ vars.ANKIWEB_ADDON_ID || '196373966' }}
+          title: "CSV Import Plus"
+          tags: "csv import"
+          support-page: "https://github.com/athulkrishna2015/csv-import-plus"
+          branches: |
+            2.1.1-25.09.4+
+          addon-files: |
+            csv_import_plus.ankiaddon
+          description-file: README.md
