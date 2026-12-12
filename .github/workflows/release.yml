@@ -1,75 +1,197 @@
-name: Build and Upload to AnkiWeb
+name: Release
+
+# Automated release pipeline (mirrors the AI-Hints add-on's workflow).
+# The manual flow stays the same up to publishing: commit on main, update
+# CHANGELOG.md, bump + build locally, then publish the GitHub release, e.g.
+#   gh release create vX.Y.Z --title "CSV Import Plus vX.Y.Z" --notes "<notes>"
+# Publishing fires this workflow, which:
+#   1. runs the stable unit tests (fail fast: nothing broken ships),
+#   2. rebuilds the .ankiaddon from the tag (version forced to the tag),
+#   3. attaches it to the GitHub release (overwriting on re-runs),
+#   4. uploads the same file to AnkiWeb (addon 196373966) via
+#      athulkrishna2015/ankiweb-api@v1, preserving the listing's title,
+#      tags, support page and branch range, and refreshing the
+#      listing description from README.md.
+#
+# One-time setup (repo Settings -> Secrets and variables -> Actions -> Secrets):
+#   - ANKIWEB_USERNAME  (AnkiWeb login email)
+#   - ANKIWEB_PASSWORD  (plain-password auth; interactive 2FA is unsupported)
+# Secrets are per-repository: they must be set on THIS repo even if the
+# AI-Hints repo already has them. Easiest from a terminal:
+#   gh secret set ANKIWEB_USERNAME
+#   gh secret set ANKIWEB_PASSWORD
+# To rebuild/republish an existing tag without cutting a new release:
+# Actions -> Release -> Run workflow -> enter the tag (e.g. v3.5.0).
+# To rehearse the pipeline (tests + build + description check) without
+# touching the release or AnkiWeb: same dialog, tick `dry_run`.
 
 on:
-  workflow_dispatch:
-    inputs:
-      version:
-        description: "Explicit version to build (optional, e.g. 3.5.0)"
-        required: false
-  push:
-    tags:
-      - "v*"
   release:
     types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to rebuild/republish (e.g. v3.5.0). With dry_run, a branch (e.g. main) is also accepted."
+        required: true
+      dry_run:
+        description: "Rehearse only: run tests and the build, skip the release + AnkiWeb uploads"
+        type: boolean
+        default: false
 
 permissions:
-  contents: read
+  contents: write # attach the .ankiaddon to the release
 
 jobs:
-  build:
+  build-test-publish:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
+      - name: Resolve and validate ref
+        id: ref
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+          INPUT_REF: ${{ inputs.tag }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          ref="${EVENT_TAG:-$INPUT_REF}"
+          if [ -z "$ref" ]; then
+            echo "::error::No ref given. Pass one via workflow_dispatch." >&2
+            exit 1
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          # Fail early and legibly. A ref that does not exist otherwise
+          # surfaces much later as a raw "upload-pack: not our ref" failure
+          # from actions/checkout, and a missing release only fails at the
+          # attach step -- after the tests and build have already run.
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${ref}" >/dev/null 2>&1; then
+            is_tag=true
+          elif [ "$DRY_RUN" = "true" ] && gh api "repos/${GITHUB_REPOSITORY}/branches/${ref}" >/dev/null 2>&1; then
+            # Branch builds are rehearsal-only: a real release always ships
+            # from a tag, so nothing may ever be published off an untagged commit.
+            is_tag=false
+            echo "::notice::'$ref' is a branch, not a tag; dry run only, nothing will be published."
+          else
+            echo "::error::'$ref' is neither a tag nor a branch in this repository." >&2
+            exit 1
+          fi
+          # --repo is mandatory here: this step runs before actions/checkout,
+          # so gh has no git remote to infer the repository from and would fail
+          # with "failed to run git" instead of answering the question.
+          if [ "$is_tag" = "true" ] && ! gh release view "$ref" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if [ "$DRY_RUN" != "true" ]; then
+              echo "::error::No GitHub release found for '$ref'. Create one first." >&2
+              exit 1
+            fi
+            echo "::warning::No GitHub release for '$ref'; a dry run skips the uploads anyway."
+          fi
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "dry_run=true" >> "$GITHUB_OUTPUT"
+            echo "Dry run: the release and AnkiWeb upload steps will be skipped."
+          fi
+
+      - name: Check out the ref
         uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.ref.outputs.ref }}
+          submodules: recursive
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
+          python-version: "3.12"
+
+      - name: Derive version
+        id: version
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          if [[ "$version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+            echo "Building $version from $TAG"
+          elif [ "$DRY_RUN" = "true" ]; then
+            # Branch rehearsal: there is no version tag, so use the version the
+            # working tree already carries. Never published -- a real release
+            # always builds from a tag.
+            version=$(cat addon/VERSION)
+            if ! [[ "$version" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
+              echo "::error::addon/VERSION is '$version', which is not a version." >&2
+              exit 1
+            fi
+            echo "version=$version" >> "$GITHUB_OUTPUT"
+            echo "Dry run from branch '$TAG': building with the tree's version $version"
+          else
+            echo "::error::'$TAG' is not a version tag (expected v<major>.<minor>[.<patch>])." >&2
+            exit 1
+          fi
+        env:
+          TAG: ${{ steps.ref.outputs.ref }}
+          DRY_RUN: ${{ steps.ref.outputs.dry_run }}
+
+      - name: Run unit tests
+        run: |
+          set -euo pipefail
+          # The unit tests import the add-on against the real aqt frontend.
+          python3 -m pip install --upgrade pip anki aqt
+          export QT_QPA_PLATFORM=offscreen
+          # One interpreter per file: the suites share global mocks and
+          # pollute each other inside a single combined run. The functional
+          # suite needs a live Anki collection + display, so it is not part
+          # of this hermetic subset.
+          for t in test_detector test_importer; do
+            python3 -m unittest "tests.$t"
+          done
 
       - name: Build .ankiaddon
+        id: build
         run: |
-          if [ -n "${{ github.event.inputs.version }}" ]; then
-            python make_ankiaddon.py "${{ github.event.inputs.version }}"
-          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            VERSION="${GITHUB_REF#refs/tags/v}"
-            python make_ankiaddon.py "$VERSION"
-          else
-            python make_ankiaddon.py
-          fi
-          # Normalize artifact name for downstream steps
+          set -euo pipefail
+          python3 make_ankiaddon.py "${{ steps.version.outputs.version }}"
+          # Normalize the asset name so re-runs overwrite the same file on
+          # the GitHub release instead of accumulating timestamped copies.
           mv *.ankiaddon csv_import_plus.ankiaddon
+          echo "ankiaddon=csv_import_plus.ankiaddon" >> "$GITHUB_OUTPUT"
+          echo "Built csv_import_plus.ankiaddon"
 
-      - name: Upload build artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ankiaddon
-          path: csv_import_plus.ankiaddon
+      - name: Check AnkiWeb description size
+        run: |
+          set -euo pipefail
+          # AnkiWeb rejects descriptions over 65535 bytes -- and rejects them
+          # *silently from the add-on's point of view*: the upload fails and the
+          # listing keeps its previous text, so it looks like the README was
+          # dropped. Fail loudly here instead of shipping a stale description.
+          size=$(wc -c < README.md)
+          echo "README.md: $size bytes (AnkiWeb limit 65535)"
+          if [ "$size" -gt 65535 ]; then
+            echo "::error::README.md is $size bytes; AnkiWeb rejects descriptions over 65535." >&2
+            exit 1
+          fi
 
-  upload:
-    needs: build
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout (for README description)
-        uses: actions/checkout@v4
-
-      - name: Download build artifact
-        uses: actions/download-artifact@v4
-        with:
-          name: ankiaddon
-          path: .
+      - name: Attach to GitHub release
+        if: steps.ref.outputs.dry_run != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.ref.outputs.ref }}
+          VERSION: ${{ steps.version.outputs.version }}
+          ASSET: ${{ steps.build.outputs.ankiaddon }}
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" --title "CSV Import Plus $VERSION" --generate-notes
+          fi
+          gh release upload "$TAG" "$ASSET" --clobber
 
       - name: Upload to AnkiWeb
-        uses: athulkrishna2015/ankiweb-api@main
+        if: steps.ref.outputs.dry_run != 'true'
+        uses: athulkrishna2015/ankiweb-api@v1
         with:
           username: ${{ secrets.ANKIWEB_USERNAME }}
           password: ${{ secrets.ANKIWEB_PASSWORD }}
-          addon-id: ${{ vars.ANKIWEB_ADDON_ID || '196373966' }}
+          addon-id: 196373966
           title: "CSV Import Plus"
           tags: "csv import"
           support-page: "https://github.com/athulkrishna2015/csv-import-plus"
           branches: |
             2.1.1-25.09.4+
-          addon-files: |
-            csv_import_plus.ankiaddon
+          addon-files: ${{ steps.build.outputs.ankiaddon }}
           description-file: README.md
