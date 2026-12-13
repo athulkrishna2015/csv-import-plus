@@ -4,6 +4,7 @@ import unittest
 import tempfile
 import shutil
 import types
+import json
 from pathlib import Path
 
 # Add parent directory and addon directory to path
@@ -581,6 +582,15 @@ class TestImporterFunctional(unittest.TestCase):
             ["c.csv", "b.csv", "a.csv"],
         )
         dialog2.accept()
+
+    def test_addon_config_defaults_file_exists_for_restart_persistence(self):
+        # Anki's Addons.getConfig() returns None without config.json and does
+        # not merge saved user values from meta.json. Supplying even an empty
+        # defaults file lets Anki merge the saved sort/layout preferences.
+        config_path = Path(__file__).resolve().parents[1] / "addon" / "config.json"
+        self.assertTrue(config_path.is_file())
+        with config_path.open(encoding="utf-8") as f:
+            self.assertIsInstance(json.load(f), dict)
 
     def test_quick_import_clipboard_sequential_mapping(self):
         import aqt

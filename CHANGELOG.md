@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+### [3.5.1] - 2026-12-13
+
+- **Fixed**: Persisted bulk-table sort, column order, and widths now restore after restarting Anki. Added the empty `config.json` defaults file required by Anki's add-on config API to merge saved user settings from `meta.json`.
+
 ### [3.5.0] - 2026-12-12
 
 - **Added**: Clicking a bulk-import table header (File Name, Date Created, Delimiter, Note Type, Rows, Status) sorts by that column; clicking again reverses the order. The sort column and direction are remembered across imports and Anki restarts.
