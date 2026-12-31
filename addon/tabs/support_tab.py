@@ -134,8 +134,11 @@ class SupportTab(QWidget):
         add_qr("BTC", "bc1qrrek3m7sr33qujjrktj949wav6mehdsk057cfx", "BTC.jpg")
         add_qr("ETH", "0xce6899e4903EcB08bE5Be65E44549fadC3F45D27", "ETH.jpg")
 
+    def _get_addon_id(self):
+        return mw.addonManager.addonFromModule(__name__)
+
     def load_supporter_state(self):
-        addon_id = mw.addonManager.addonFromModule("addon") # or __name__.split('.')[0]
+        addon_id = self._get_addon_id()
         if not addon_id:
             return
         meta = mw.addonManager.addonMeta(addon_id)
@@ -144,7 +147,7 @@ class SupportTab(QWidget):
         self.supporter_check.blockSignals(False)
 
     def on_supporter_check_toggled(self, checked):
-        addon_id = mw.addonManager.addonFromModule("addon")
+        addon_id = self._get_addon_id()
         if not addon_id:
             return
         meta = mw.addonManager.addonMeta(addon_id)

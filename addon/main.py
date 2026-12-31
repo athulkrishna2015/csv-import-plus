@@ -12,26 +12,28 @@ from aqt.qt import (
     Qt,
 )
 
+from . import detector
 from .dialog import CSVImportPlusDialog
 
 
 def is_valid_csv_text(text: str) -> bool:
-    text = text.strip()
+    text = (text or "").lstrip("\ufeff").strip()
     if not text:
         return False
-    if text.startswith("#notetype:") or text.startswith("#separator:"):
+    directives = detector.extract_directives(text)
+    if directives.get("notetype") or directives.get("separator"):
         return True
-    lines = [line for line in text.splitlines() if line.strip()]
-    if not lines:
+    stripped = detector.strip_directive_lines(text).strip()
+    if not stripped:
         return False
     # Single-field cloze text ({{c1::...}}) is valid even with no separator.
-    if "{{c" in text and "::" in text:
+    if detector.detect_cloze_in_text(stripped):
         return True
-    
+
     # Try delimiters
     for delim in (',', '\t', ';', '|'):
         try:
-            reader = csv.reader(io.StringIO(text), delimiter=delim)
+            reader = csv.reader(io.StringIO(stripped), delimiter=delim)
             rows = [r for r in reader if r]
             if rows and any(len(r) > 1 for r in rows):
                 return True
@@ -41,30 +43,32 @@ def is_valid_csv_text(text: str) -> bool:
 
 
 class OverviewDragDropFilter(QObject):
+    @staticmethod
+    def _valid_local_paths(mime_data):
+        paths = []
+        if mime_data is not None and mime_data.hasUrls():
+            for url in mime_data.urls():
+                path = url.toLocalFile()
+                if path and os.path.isfile(path) and path.lower().endswith(('.csv', '.txt', '.tsv')):
+                    paths.append(path)
+        return paths
+
     def eventFilter(self, obj, event):
         if getattr(mw, "state", None) != "overview":
             return super().eventFilter(obj, event)
 
-        if event.type() == QEvent.Type.DragEnter:
-            if event.mimeData().hasUrls():
-                for url in event.mimeData().urls():
-                    path = url.toLocalFile()
-                    if path.lower().endswith(('.csv', '.txt', '.tsv')):
-                        event.acceptProposedAction()
-                        return True
-        elif event.type() == QEvent.Type.Drop:
-            if event.mimeData().hasUrls():
-                urls = event.mimeData().urls()
-                valid_paths = []
-                for url in urls:
-                    path = url.toLocalFile()
-                    if path.lower().endswith(('.csv', '.txt', '.tsv')):
-                        valid_paths.append(path)
-                if valid_paths:
-                    # Even a single dropped file uses the bulk-table UI.
-                    show_csv_import_plus_bulk_dialog(file_paths=valid_paths)
-                    event.acceptProposedAction()
-                    return True
+        etype = event.type()
+        if etype in (QEvent.Type.DragEnter, QEvent.Type.DragMove):
+            if self._valid_local_paths(event.mimeData()):
+                event.acceptProposedAction()
+                return True
+        elif etype == QEvent.Type.Drop:
+            valid_paths = self._valid_local_paths(event.mimeData())
+            if valid_paths:
+                # Even a single dropped file uses the bulk-table UI.
+                show_csv_import_plus_bulk_dialog(file_paths=valid_paths)
+                event.acceptProposedAction()
+                return True
         return super().eventFilter(obj, event)
 
 

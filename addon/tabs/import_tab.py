@@ -64,7 +64,7 @@ def _valid_paths_from_mime(mime_data):
     if mime_data is not None and mime_data.hasUrls():
         for url in mime_data.urls():
             path = url.toLocalFile()
-            if path and path.lower().endswith(('.csv', '.txt', '.tsv')):
+            if path and not os.path.isdir(path) and path.lower().endswith(('.csv', '.txt', '.tsv')):
                 paths.append(path)
     return paths
 
@@ -96,6 +96,12 @@ class FileDropTextEdit(QPlainTextEdit):
             return
         super().dragEnterEvent(event)
 
+    def dragMoveEvent(self, event):
+        if _valid_paths_from_mime(event.mimeData()):
+            event.acceptProposedAction()
+            return
+        super().dragMoveEvent(event)
+
     def dropEvent(self, event):
         if _forward_file_drop(self.dialog, event):
             return
@@ -119,6 +125,12 @@ class ReorderableTableWidget(QTableWidget):
             event.acceptProposedAction()
             return
         super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event):
+        if event.source() != self and _valid_paths_from_mime(event.mimeData()):
+            event.acceptProposedAction()
+            return
+        super().dragMoveEvent(event)
 
     def dropEvent(self, event):
         if event.source() == self:
@@ -491,7 +503,9 @@ class ImportTab(QWidget):
             self.dialog.create_subdeck()
 
     def on_delimiter_changed(self, index):
-        if hasattr(self.dialog, "on_content_changed"):
+        if hasattr(self.dialog, "on_delimiter_changed"):
+            self.dialog.on_delimiter_changed(index)
+        elif hasattr(self.dialog, "on_content_changed"):
             self.dialog.on_content_changed()
 
     def on_do_import(self):

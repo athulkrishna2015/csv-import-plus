@@ -64,7 +64,15 @@ class HistoryTab(QWidget):
             batch_item.setData(0, Qt.ItemDataRole.UserRole, real_idx)
             
             notetype_name = batch.get("notetype_name", "Unknown")
-            batch_item.setText(0, f"[{batch['time']}] Added {batch['added']} cards to '{batch['deck_name']}' ({notetype_name})")
+            added = batch.get("added", 0)
+            updated = batch.get("updated", 0)
+            if updated > 0 and added > 0:
+                action_desc = f"Added {added}, updated {updated} notes"
+            elif updated > 0:
+                action_desc = f"Updated {updated} notes"
+            else:
+                action_desc = f"Added {added} cards"
+            batch_item.setText(0, f"[{batch['time']}] {action_desc} in '{batch['deck_name']}' ({notetype_name})")
             
             batch_del_btn = QPushButton("Delete Batch")
             batch_del_btn.setStyleSheet("color: #d32f2f; font-weight: bold; padding: 2px 8px; margin: 2px;")
@@ -150,6 +158,23 @@ class HistoryTab(QWidget):
         browser.form.searchEdit.lineEdit().setText(query)
         browser.onSearchActivated()
 
+    @staticmethod
+    def _remove_notes_and_refresh(nids):
+        if not nids:
+            return
+        try:
+            mw.col.remove_notes(list(nids))
+        except Exception:
+            try:
+                mw.col.remNotes(list(nids))
+            except Exception:
+                return
+        if hasattr(mw, "reset"):
+            try:
+                mw.reset()
+            except Exception:
+                pass
+
     def delete_selected_history(self):
         selected = self.history_tree.selectedItems()
         if not selected:
@@ -171,13 +196,7 @@ class HistoryTab(QWidget):
         if not nids_to_del:
             return
 
-        try:
-            mw.col.remove_notes(list(nids_to_del))
-        except Exception:
-            try:
-                mw.col.remNotes(list(nids_to_del))
-            except Exception:
-                pass
+        self._remove_notes_and_refresh(nids_to_del)
 
         history = getattr(mw, "csv_import_plus_history", [])
         for batch in history:
@@ -186,8 +205,9 @@ class HistoryTab(QWidget):
                 if (isinstance(c, dict) and c.get("id") not in nids_to_del) or not isinstance(c, dict)
             ]
             batch["added"] = len(batch["cards"])
+            batch["updated"] = 0
             
-        history[:] = [b for b in history if b["added"] > 0]
+        history[:] = [b for b in history if b["cards"]]
         self.refresh_history()
 
     def delete_history_batch(self, real_idx):
@@ -198,14 +218,7 @@ class HistoryTab(QWidget):
             for c in batch["cards"]:
                 if isinstance(c, dict) and c.get("id"):
                     nids.append(c["id"])
-            if nids:
-                try:
-                    mw.col.remove_notes(nids)
-                except Exception:
-                    try:
-                        mw.col.remNotes(nids)
-                    except Exception:
-                        pass
+            self._remove_notes_and_refresh(nids)
             del history[real_idx]
             self.refresh_history()
 
@@ -217,15 +230,10 @@ class HistoryTab(QWidget):
             if 0 <= card_idx < len(cards):
                 c = cards[card_idx]
                 if isinstance(c, dict) and c.get("id"):
-                    try:
-                        mw.col.remove_notes([c["id"]])
-                    except Exception:
-                        try:
-                            mw.col.remNotes([c["id"]])
-                        except Exception:
-                            pass
+                    self._remove_notes_and_refresh([c["id"]])
                 del cards[card_idx]
                 batch["added"] = len(cards)
+                batch["updated"] = 0
                 if not cards:
                     del history[real_idx]
                 self.refresh_history()

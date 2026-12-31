@@ -58,7 +58,7 @@ def create_subdeck(deck_combo, subdeck_edit, status_label):
         return None
 
     child = re.sub(r"\s{2,}", " ", child)
-    full_name = f"{parent_name}::{child}"
+    full_name = f"{parent_name}::{child}" if parent_name else child
     try:
         did = mw.col.decks.id(full_name)
         mw.col.decks.select(did)

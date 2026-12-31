@@ -104,6 +104,7 @@ class CSVImportPlusDialog(QDialog):
         self.bulk_sort_order = "asc"
         self.bulk_file_details = []
         self._restoring_bulk_table = False
+        self._delimiter_set_by_directive = False
         self._bulk_header_save_timer = QTimer(self)
         self._bulk_header_save_timer.setSingleShot(True)
         self._bulk_header_save_timer.timeout.connect(self._save_bulk_table_prefs)
@@ -115,7 +116,7 @@ class CSVImportPlusDialog(QDialog):
         self.model_infos = self.get_model_infos()
         self.notetype_combo.clear()
         self.notetype_combo.addItems([m.name for m in self.model_infos])
-        self.notetype_combo.currentIndexChanged.connect(self.update_field_mapping_ui)
+        self.notetype_combo.currentIndexChanged.connect(self.on_notetype_changed)
         self.update_field_mapping_ui()
         self._clipboard = QApplication.clipboard()
         if self._clipboard is not None:
@@ -124,6 +125,11 @@ class CSVImportPlusDialog(QDialog):
             )
         self.update_quick_clipboard_button_state()
         self.load_config()
+        self.allow_html_check.stateChanged.connect(lambda _: self.save_config())
+        self.existing_notes_combo.currentIndexChanged.connect(lambda _: self.save_config())
+        self.match_scope_combo.currentIndexChanged.connect(lambda _: self.save_config())
+        self.tag_all_edit.textChanged.connect(lambda _: self.save_config())
+        self.tag_updated_edit.textChanged.connect(lambda _: self.save_config())
         self.history_tab_widget.refresh_history()
 
         self.undo_shortcut = QShortcut(QKeySequence("Ctrl+Z"), self)
@@ -154,7 +160,7 @@ class CSVImportPlusDialog(QDialog):
         if mime_data is not None and mime_data.hasUrls():
             for url in mime_data.urls():
                 path = url.toLocalFile()
-                if path and path.lower().endswith(('.csv', '.txt', '.tsv')):
+                if path and not os.path.isdir(path) and path.lower().endswith(('.csv', '.txt', '.tsv')):
                     paths.append(path)
         return paths
 
@@ -185,6 +191,12 @@ class CSVImportPlusDialog(QDialog):
             return
         super().dragEnterEvent(event)
 
+    def dragMoveEvent(self, event):
+        if self._valid_paths_from_mime(event.mimeData()):
+            event.acceptProposedAction()
+            return
+        super().dragMoveEvent(event)
+
     def dropEvent(self, event):
         if self.handle_dropped_file_paths(
             self._valid_paths_from_mime(event.mimeData())
@@ -197,20 +209,24 @@ class CSVImportPlusDialog(QDialog):
     setup_ui = ui.setup_ui
 
     def on_anki_undo(self):
-        if getattr(self, "raw_csv_edit", None) and self.raw_csv_edit.hasFocus():
-            self.raw_csv_edit.undo()
-        else:
-            if hasattr(mw, "onUndo"):
-                mw.onUndo()
-                self.history_tab_widget.refresh_history()
+        focused = QApplication.focusWidget()
+        if focused is getattr(self, "csv_text", None) or isinstance(focused, QLineEdit):
+            if hasattr(focused, "undo"):
+                focused.undo()
+                return
+        if hasattr(mw, "onUndo"):
+            mw.onUndo()
+            self.history_tab_widget.refresh_history()
 
     def on_anki_redo(self):
-        if getattr(self, "raw_csv_edit", None) and self.raw_csv_edit.hasFocus():
-            self.raw_csv_edit.redo()
-        else:
-            if hasattr(mw, "onRedo"):
-                mw.onRedo()
-                self.history_tab_widget.refresh_history()
+        focused = QApplication.focusWidget()
+        if focused is getattr(self, "csv_text", None) or isinstance(focused, QLineEdit):
+            if hasattr(focused, "redo"):
+                focused.redo()
+                return
+        if hasattr(mw, "onRedo"):
+            mw.onRedo()
+            self.history_tab_widget.refresh_history()
 
     # -------------------- Config --------------------
     def _get_config_name(self):
@@ -242,12 +258,18 @@ class CSVImportPlusDialog(QDialog):
         self.allow_html_check.setChecked(config.get("allow_html", True))
         self.allow_html_check.blockSignals(False)
 
+        existing_idx = config.get("existing_notes_index", 2)
+        if not isinstance(existing_idx, int) or not (0 <= existing_idx < self.existing_notes_combo.count()):
+            existing_idx = 2
         self.existing_notes_combo.blockSignals(True)
-        self.existing_notes_combo.setCurrentIndex(config.get("existing_notes_index", 2))
+        self.existing_notes_combo.setCurrentIndex(existing_idx)
         self.existing_notes_combo.blockSignals(False)
 
+        match_idx = config.get("match_scope_index", 0)
+        if not isinstance(match_idx, int) or not (0 <= match_idx < self.match_scope_combo.count()):
+            match_idx = 0
         self.match_scope_combo.blockSignals(True)
-        self.match_scope_combo.setCurrentIndex(config.get("match_scope_index", 0))
+        self.match_scope_combo.setCurrentIndex(match_idx)
         self.match_scope_combo.blockSignals(False)
 
         self.tag_all_edit.blockSignals(True)
@@ -258,12 +280,10 @@ class CSVImportPlusDialog(QDialog):
         self.tag_updated_edit.setText(config.get("tag_updated", ""))
         self.tag_updated_edit.blockSignals(False)
 
-        # Connect signals for auto-save
-        self.allow_html_check.stateChanged.connect(lambda _: self.save_config())
-        self.existing_notes_combo.currentIndexChanged.connect(lambda _: self.save_config())
-        self.match_scope_combo.currentIndexChanged.connect(lambda _: self.save_config())
-        self.tag_all_edit.textChanged.connect(lambda _: self.save_config())
-        self.tag_updated_edit.textChanged.connect(lambda _: self.save_config())
+        if self.deck_lock_check.isChecked() and self.locked_deck_name:
+            idx = self.deck_combo.findText(self.locked_deck_name)
+            if idx >= 0:
+                self.deck_combo.setCurrentIndex(idx)
 
         self.update_quick_clipboard_button_state()
 
@@ -628,7 +648,9 @@ class CSVImportPlusDialog(QDialog):
         self.import_tab_widget.anki_btn.setVisible(True)
 
         # Clear any pasted CSV text to use the file instead
+        self.csv_text.blockSignals(True)
         self.csv_text.clear()
+        self.csv_text.blockSignals(False)
 
         # Prefill subdeck name from filename
         base = os.path.splitext(os.path.basename(path))[0]
@@ -677,7 +699,9 @@ class CSVImportPlusDialog(QDialog):
         self.import_tab_widget.anki_btn.setVisible(False)
 
         # Clear pasted text in editor
+        self.csv_text.blockSignals(True)
         self.csv_text.clear()
+        self.csv_text.blockSignals(False)
 
         if len(unique_paths) == 1:
             # Prefill subdeck name from filename (as the old single-file UI did)
@@ -685,96 +709,112 @@ class CSVImportPlusDialog(QDialog):
             self.subdeck_edit.setText(base)
 
         self.select_active_deck()
-        # Populate bulk table (applies any remembered sort order)
+        # Populate bulk table (applies any remembered sort order and syncs single-file UI)
         self.populate_bulk_table()
-        self.on_content_changed()
+        self.update_quick_clipboard_button_state()
+
+    @staticmethod
+    def _read_file_content(path: str) -> str:
+        if not path:
+            return ""
+        # Try utf-8-sig first so UTF-8 files with a BOM don't leave a literal
+        # \ufeff prefix that breaks #separator:/#notetype:/#html: directives.
+        for enc in ("utf-8-sig", "utf-8"):
+            try:
+                with open(path, "r", encoding=enc, newline="") as f:
+                    return f.read()
+            except Exception:
+                continue
+        try:
+            with open(path, "r", errors="ignore") as f:
+                return f.read().lstrip("\ufeff")
+        except Exception:
+            return ""
+
+    def _build_bulk_file_detail(self, path: str) -> dict:
+        content = self._read_file_content(path)
+        # Same shared detector as paste mode: strips #directives,
+        # honors #separator/#notetype/#html/#tags, counts data rows only.
+        detected = detector.detect_content(
+            content,
+            model_infos=self.model_infos,
+            header_check=self.header_check,
+            auto_delimiter=not self.disable_delimiter_auto_detect_check.isChecked(),
+            auto_notetype=not self.disable_notetype_auto_detect_check.isChecked(),
+        )
+        directive_delim_idx = detector.delimiter_combo_index(
+            detected.get("directive_delimiter")
+        )
+        selected_delim_idx = (
+            directive_delim_idx if directive_delim_idx is not None else 0
+        )
+        created_ts = file_created_timestamp(path)
+        return {
+            "path": path,
+            "content": content,
+            "delimiter": detected["delimiter"],
+            "model_idx": detected["model_idx"],
+            "rows_count": detected["rows_count"],
+            "selected_delim_idx": selected_delim_idx,
+            "created_ts": created_ts,
+            "created": created_ts,
+            "date_created": created_ts,
+            "status": "Ready",
+            "allow_html": detected.get("allow_html"),
+            "tags": detected.get("tags", ""),
+        }
+
+    def _sync_single_bulk_file_to_main_ui(self):
+        """Keep the main dropdowns/mapping in sync for a single dropped file."""
+        if len(self.bulk_file_details) != 1:
+            return
+        only = self.bulk_file_details[0]
+        if only.get("model_idx") is not None:
+            self.notetype_combo.blockSignals(True)
+            self.notetype_combo.setCurrentIndex(only["model_idx"])
+            self.notetype_combo.blockSignals(False)
+        if only.get("allow_html") is not None:
+            self.allow_html_check.blockSignals(True)
+            self.allow_html_check.setChecked(bool(only["allow_html"]))
+            self.allow_html_check.blockSignals(False)
+        selected_idx = only.get("selected_delim_idx", 0)
+        self.delimiter_combo.blockSignals(True)
+        try:
+            delim = only.get("delimiter")
+            if delim and not self.disable_delimiter_auto_detect_check.isChecked():
+                self.delimiter_combo.setItemText(
+                    0, f"Auto-detect ({detector.get_delimiter_name(delim)})"
+                )
+            else:
+                self.delimiter_combo.setItemText(0, "Auto-detect")
+        except Exception:
+            pass
+        self.delimiter_combo.setCurrentIndex(selected_idx)
+        self.delimiter_combo.blockSignals(False)
+        self._delimiter_set_by_directive = bool(selected_idx)
+        self.update_field_mapping_ui()
+
+    def _update_bulk_file_header_ui(self):
+        count = len(self.file_paths)
+        if count == 1:
+            self.file_edit.setText(self.file_paths[0])
+            self.import_tab_widget.quick_btn.setText("Quick Import")
+            base = os.path.splitext(os.path.basename(self.file_paths[0]))[0]
+            self.subdeck_edit.setText(base)
+        elif count > 1:
+            self.file_edit.setText(f"{count} files selected")
+            self.import_tab_widget.quick_btn.setText("Quick Import All")
 
     def populate_bulk_table(self):
-        self.bulk_file_details = []
-
-        for path in self.file_paths:
-
-            # Read file content
-            content = ""
-            for enc in ("utf-8", "utf-8-sig"):
-                try:
-                    with open(path, "r", encoding=enc, newline="") as f:
-                        content = f.read()
-                        break
-                except Exception:
-                    continue
-            if not content:
-                try:
-                    with open(path, "r", errors="ignore") as f:
-                        content = f.read()
-                except Exception:
-                    pass
-            
-            # Same shared detector as paste mode: strips #directives,
-            # honors #separator/#notetype/#html/#tags, counts data rows only.
-            detected = detector.detect_content(
-                content,
-                model_infos=self.model_infos,
-                header_check=self.header_check,
-                auto_delimiter=not self.disable_delimiter_auto_detect_check.isChecked(),
-                auto_notetype=not self.disable_notetype_auto_detect_check.isChecked(),
-            )
-            directive_delim_idx = detector.delimiter_combo_index(
-                detected.get("directive_delimiter")
-            )
-            selected_delim_idx = (
-                directive_delim_idx if directive_delim_idx is not None else 0
-            )
-            created_ts = file_created_timestamp(path)
-            self.bulk_file_details.append({
-                "path": path,
-                "content": content,
-                "delimiter": detected["delimiter"],
-                "model_idx": detected["model_idx"],
-                "rows_count": detected["rows_count"],
-                "selected_delim_idx": selected_delim_idx,
-                "created_ts": created_ts,
-                "created": created_ts,
-                "date_created": created_ts,
-                "status": "Ready",
-                "allow_html": detected.get("allow_html"),
-                "tags": detected.get("tags", ""),
-            })
+        self.bulk_file_details = [
+            self._build_bulk_file_detail(path) for path in self.file_paths
+        ]
 
         # Apply the remembered/current sort before building rows so the
         # table (and a subsequent bulk import) follows it for the next load.
         self._apply_bulk_sort()
-
-        # With a single dropped file, keep the main dropdowns/mapping in
-        # sync so both views agree (paste mode does this automatically).
-        if len(self.bulk_file_details) == 1:
-            only = self.bulk_file_details[0]
-            if only.get("model_idx") is not None:
-                self.notetype_combo.blockSignals(True)
-                self.notetype_combo.setCurrentIndex(only["model_idx"])
-                self.notetype_combo.blockSignals(False)
-            if only.get("allow_html") is not None:
-                self.allow_html_check.blockSignals(True)
-                self.allow_html_check.setChecked(bool(only["allow_html"]))
-                self.allow_html_check.blockSignals(False)
-            if only.get("selected_delim_idx"):
-                self.delimiter_combo.blockSignals(True)
-                self.delimiter_combo.setCurrentIndex(only["selected_delim_idx"])
-                self.delimiter_combo.blockSignals(False)
-            self.update_field_mapping_ui()
-
-        self.import_tab_widget.bulk_table.setRowCount(0)
-        self.import_tab_widget.bulk_table.setRowCount(len(self.bulk_file_details))
-        for row_idx, details in enumerate(self.bulk_file_details):
-            self.setup_bulk_table_row(
-                row_idx,
-                os.path.basename(details["path"]),
-                details["path"],
-                details["content"],
-                details["delimiter"],
-                details["model_idx"],
-                details["rows_count"],
-            )
+        self._sync_single_bulk_file_to_main_ui()
+        self.refresh_bulk_table_from_details()
 
     def refresh_bulk_table_from_details(self):
         self.import_tab_widget.bulk_table.setRowCount(0)
@@ -879,31 +919,37 @@ class CSVImportPlusDialog(QDialog):
         if 0 <= row_idx < len(self.bulk_file_details):
             details = self.bulk_file_details[row_idx]
             details["selected_delim_idx"] = combo_idx
-            
+
             # Recalculate delimiter and rows_count (directives stripped,
             # via the same shared detector as paste mode).
             detected = detector.detect_content(details["content"])
-            delimiter = ","
-            if combo_idx == 0: # Auto-detect
-                delimiter = detected.get("directive_delimiter") or detected.get("detected_delimiter") or ","
+            if combo_idx == 0:  # Auto-detect
+                delimiter = (
+                    detected.get("directive_delimiter")
+                    or detected.get("detected_delimiter")
+                    or ","
+                )
             else:
                 delim_map = {1: ",", 2: "\t", 3: ";", 4: "|"}
                 delimiter = delim_map.get(combo_idx, ",")
             details["delimiter"] = delimiter
-            rows_count = 0
-            if detected.get("content"):
-                try:
-                    reader = csv.reader(io.StringIO(detected["content"]), delimiter=delimiter)
-                    rows_count = sum(1 for _ in reader)
-                except Exception:
-                    pass
+            rows_count = detector.count_non_empty_rows(
+                detected.get("content", ""), delimiter
+            )
             details["rows_count"] = rows_count
-            
+
             # Update rows count item in table
             item_rows = self.import_tab_widget.bulk_table.item(row_idx, COL_ROWS)
             if item_rows:
                 item_rows.setText(str(rows_count))
                 item_rows.setData(Qt.ItemDataRole.UserRole, rows_count)
+
+            if len(self.bulk_file_details) == 1 and row_idx == 0:
+                self.delimiter_combo.blockSignals(True)
+                self.delimiter_combo.setCurrentIndex(combo_idx)
+                self.delimiter_combo.blockSignals(False)
+                self._delimiter_set_by_directive = False
+                self.update_field_mapping_ui()
 
     def on_row_model_changed(self, row_idx, combo_idx):
         if 0 <= row_idx < len(self.bulk_file_details):
@@ -912,6 +958,36 @@ class CSVImportPlusDialog(QDialog):
                 details["model_idx"] = None
             else:
                 details["model_idx"] = combo_idx - 1
+            if len(self.bulk_file_details) == 1 and row_idx == 0 and details["model_idx"] is not None:
+                self.notetype_combo.blockSignals(True)
+                self.notetype_combo.setCurrentIndex(details["model_idx"])
+                self.notetype_combo.blockSignals(False)
+                self.update_field_mapping_ui()
+
+    def on_notetype_changed(self, index):
+        if len(self.bulk_file_details) == 1 and 0 <= index < len(self.model_infos):
+            self.bulk_file_details[0]["model_idx"] = index
+            row_combo = self.import_tab_widget.bulk_table.cellWidget(0, COL_NOTETYPE)
+            if row_combo is not None:
+                row_combo.blockSignals(True)
+                row_combo.setCurrentIndex(index + 1)
+                row_combo.blockSignals(False)
+        self.update_field_mapping_ui()
+
+    def on_delimiter_changed(self, index):
+        self._delimiter_set_by_directive = False
+        if self.file_paths:
+            if len(self.bulk_file_details) == 1:
+                row_combo = self.import_tab_widget.bulk_table.cellWidget(0, COL_DELIMITER)
+                if row_combo is not None:
+                    row_combo.blockSignals(True)
+                    row_combo.setCurrentIndex(index)
+                    row_combo.blockSignals(False)
+                self.on_row_delimiter_changed(0, index)
+            else:
+                self.update_field_mapping_ui()
+            return
+        self.on_content_changed()
 
     def move_bulk_file_to(self, src_row, dest_row):
         if src_row == dest_row:
@@ -935,6 +1011,8 @@ class CSVImportPlusDialog(QDialog):
             if not self.file_paths:
                 self.load_text_content("")
             else:
+                self._update_bulk_file_header_ui()
+                self._sync_single_bulk_file_to_main_ui()
                 self.refresh_bulk_table_from_details()
 
     def load_text_content(self, text: str):
@@ -952,7 +1030,9 @@ class CSVImportPlusDialog(QDialog):
         self.import_tab_widget.quick_btn.setText("Quick Import")
         self.import_tab_widget.anki_btn.setVisible(True)
 
+        self.csv_text.blockSignals(True)
         self.csv_text.setPlainText(text)
+        self.csv_text.blockSignals(False)
         self.select_active_deck()
         self.on_content_changed()
 
@@ -978,21 +1058,7 @@ class CSVImportPlusDialog(QDialog):
             self.load_files(paths)
 
     def read_file_text(self) -> str:
-        if not self.file_path:
-            return ""
-        # Try utf-8 and utf-8-sig
-        for enc in ("utf-8", "utf-8-sig"):
-            try:
-                with open(self.file_path, "r", encoding=enc, newline="") as f:
-                    return f.read()
-            except Exception:
-                continue
-        # Fallback
-        try:
-            with open(self.file_path, "r", errors="ignore") as f:
-                return f.read()
-        except Exception:
-            return ""
+        return self._read_file_content(self.file_path)
 
     def get_active_raw(self) -> str:
         # Prefer Paste if it has content; otherwise use selected file (if any)
@@ -1033,8 +1099,18 @@ class CSVImportPlusDialog(QDialog):
         if not csv_content:
             return False
 
+        # Single-field cloze text ({{c1::...}}) or explicit #notetype:/#separator:
+        # directives with non-empty data are valid even without column separators.
+        if detector.detect_cloze_in_text(csv_content):
+            return True
+        directives = detector.extract_directives(raw)
+        if directives.get("notetype") or directives.get("separator"):
+            return True
+
         try:
-            delimiter = importer.get_delimiter(self.delimiter_combo, csv_content)
+            delimiter = importer.get_delimiter(
+                self.delimiter_combo, csv_content, raw_content=raw
+            )
             reader = csv.reader(io.StringIO(csv_content), delimiter=delimiter)
             rows = [row for row in reader if any(cell.strip() for cell in row)]
         except Exception:
@@ -1115,12 +1191,18 @@ class CSVImportPlusDialog(QDialog):
                 self.allow_html_check.blockSignals(True)
                 self.allow_html_check.setChecked(bool(detected["allow_html"]))
                 self.allow_html_check.blockSignals(False)
-            chosen = detected.get("directive_delimiter") or detected.get("detected_delimiter")
-            delim_idx = detector.delimiter_combo_index(chosen)
+            directive_delim = detected.get("directive_delimiter")
+            delim_idx = detector.delimiter_combo_index(directive_delim)
             if delim_idx is not None:
                 self.delimiter_combo.blockSignals(True)
                 self.delimiter_combo.setCurrentIndex(delim_idx)
                 self.delimiter_combo.blockSignals(False)
+                self._delimiter_set_by_directive = True
+            elif self._delimiter_set_by_directive:
+                self.delimiter_combo.blockSignals(True)
+                self.delimiter_combo.setCurrentIndex(0)
+                self.delimiter_combo.blockSignals(False)
+                self._delimiter_set_by_directive = False
 
         if detected.get("model_idx") is not None:
             self.notetype_combo.blockSignals(True)
@@ -1137,14 +1219,11 @@ class CSVImportPlusDialog(QDialog):
 
     def _build_clipboard_import_summary(self, raw: str) -> str:
         csv_content = detector.strip_directive_lines(raw)
-        delimiter = importer.get_delimiter(self.delimiter_combo, csv_content)
+        delimiter = importer.get_delimiter(
+            self.delimiter_combo, csv_content, raw_content=raw
+        )
         delimiter_name = detector.get_delimiter_name(delimiter)
-
-        try:
-            reader = csv.reader(io.StringIO(csv_content), delimiter=delimiter)
-            row_count = sum(1 for _ in reader)
-        except Exception:
-            row_count = 0
+        row_count = detector.count_non_empty_rows(csv_content, delimiter)
 
         rows_to_import = row_count
         if self.header_check.isChecked() and row_count > 0:
@@ -1257,9 +1336,16 @@ class CSVImportPlusDialog(QDialog):
                 self.csv_text.clear()
                 self.csv_text.blockSignals(False)
 
-            parts = [
-                f"✓ Import complete: Added {result['added']} note(s) to deck '{result['deck_name']}'"
-            ]
+            if result["updated"] > 0:
+                summary_line = (
+                    f"✓ Import complete: Added {result['added']}, updated {result['updated']} "
+                    f"note(s) in deck '{result['deck_name']}'"
+                )
+            else:
+                summary_line = (
+                    f"✓ Import complete: Added {result['added']} note(s) to deck '{result['deck_name']}'"
+                )
+            parts = [summary_line]
             if result["skipped_empty"]:
                 parts.append(f"Skipped empty rows: {result['skipped_empty']}")
             if result["used_auto_delimiter"]:
@@ -1271,15 +1357,21 @@ class CSVImportPlusDialog(QDialog):
 
     # -------------------- Status updates --------------------
     def on_content_changed(self):
+        if self._analysis_timer.isActive():
+            self._analysis_timer.stop()
         self.update_quick_clipboard_button_state()
         if self.file_paths:
-            self.populate_bulk_table()
             self.update_field_mapping_ui()
             return
         raw = self.get_active_raw()
         if not raw:
             try:
                 self.delimiter_combo.setItemText(0, "Auto-detect")
+                if self._delimiter_set_by_directive and not self.disable_delimiter_auto_detect_check.isChecked():
+                    self.delimiter_combo.blockSignals(True)
+                    self.delimiter_combo.setCurrentIndex(0)
+                    self.delimiter_combo.blockSignals(False)
+                    self._delimiter_set_by_directive = False
             except Exception:
                 pass
             self.status_label.setText("")
@@ -1338,6 +1430,12 @@ class CSVImportPlusDialog(QDialog):
                 self.delimiter_combo.blockSignals(True)
                 self.delimiter_combo.setCurrentIndex(directive_idx)
                 self.delimiter_combo.blockSignals(False)
+                self._delimiter_set_by_directive = True
+            elif self._delimiter_set_by_directive:
+                self.delimiter_combo.blockSignals(True)
+                self.delimiter_combo.setCurrentIndex(0)
+                self.delimiter_combo.blockSignals(False)
+                self._delimiter_set_by_directive = False
         else:
             try:
                 self.delimiter_combo.setItemText(0, "Auto-detect")
@@ -1346,23 +1444,22 @@ class CSVImportPlusDialog(QDialog):
 
         # Determine delimiter & rows used for preview/status and import settings.
         if disable_delim_detect:
-            delimiter = importer.get_delimiter(self.delimiter_combo, content)
-            try:
-                reader = csv.reader(io.StringIO(content), delimiter=delimiter)
-                rows = sum(1 for _ in reader)
-            except Exception:
-                rows = 0
+            delimiter = importer.get_delimiter(
+                self.delimiter_combo, content, raw_content=raw
+            )
+            rows = detector.count_non_empty_rows(content, delimiter)
         elif self.delimiter_combo.currentIndex() == 0:
-            delimiter = detected.get("detected_delimiter") or ","
+            delimiter = (
+                detected.get("directive_delimiter")
+                or detected.get("detected_delimiter")
+                or ","
+            )
             rows = detected["rows_count"]
         else:
-            delimiter = importer.get_delimiter(self.delimiter_combo, content)
-            try:
-                # Re-count with the (possibly manual) delimiter.
-                reader = csv.reader(io.StringIO(content), delimiter=delimiter)
-                rows = sum(1 for _ in reader)
-            except Exception:
-                rows = detected["rows_count"]
+            delimiter = importer.get_delimiter(
+                self.delimiter_combo, content, raw_content=raw
+            )
+            rows = detector.count_non_empty_rows(content, delimiter)
 
         delim_name = detector.get_delimiter_name(delimiter)
 
@@ -1432,13 +1529,24 @@ class CSVImportPlusDialog(QDialog):
             # Revert to single file/editor mode
             self.load_text_content("")
         else:
+            self._update_bulk_file_header_ui()
+            self._sync_single_bulk_file_to_main_ui()
             self.refresh_bulk_table_from_details()
 
     def add_file_paths(self, paths):
-        for p in paths:
-            if p not in self.file_paths:
-                self.file_paths.append(p)
-        self.load_files(self.file_paths)
+        new_paths = [p for p in paths if p not in self.file_paths]
+        if not new_paths:
+            return
+        if not self.bulk_file_details:
+            self.load_files(list(self.file_paths) + new_paths)
+            return
+        for p in new_paths:
+            self.file_paths.append(p)
+            self.bulk_file_details.append(self._build_bulk_file_detail(p))
+        self._apply_bulk_sort()
+        self._update_bulk_file_header_ui()
+        self._sync_single_bulk_file_to_main_ui()
+        self.refresh_bulk_table_from_details()
 
     def run_bulk_import(self):
         if not self.file_paths:
@@ -1478,99 +1586,106 @@ class CSVImportPlusDialog(QDialog):
         total_updated = 0
         total_skipped = 0
         success_count = 0
-        
-        for idx, details in enumerate(self.bulk_file_details):
-            path = details["path"]
-            content = details["content"]
-            delimiter = details["delimiter"]
-            model_idx = details["model_idx"]
-            
-            if model_idx is None:
-                details["status"] = "Failed: No note type selected/picked"
-                self.import_tab_widget.bulk_table.setItem(idx, COL_STATUS, QTableWidgetItem(details["status"]))
-                continue
 
-            details["status"] = "Importing..."
-            self.import_tab_widget.bulk_table.setItem(idx, COL_STATUS, QTableWidgetItem(details["status"]))
-            QApplication.processEvents()
-            
-            # Per-file #html:/#tags: headers override the global settings.
-            allow_html = (
-                bool(details["allow_html"])
-                if details.get("allow_html") is not None
-                else global_allow_html
-            )
-            file_tag_all = tag_all
-            if details.get("tags"):
-                file_tag_all = (tag_all + " " + details["tags"]).strip()
-            dummy_deck_combo = DummyWidget(_index=deck_idx, _text=self.deck_combo.currentText())
-            dummy_notetype_combo = DummyWidget(_index=model_idx)
-            dummy_delimiter_combo = DummyWidget(_index=details.get("selected_delim_idx", 0), _text="Auto-detect")
-            dummy_header_check = DummyWidget(_checked=header_checked)
-            
-            # Determine mapping for this specific file
-            file_field_mapping = {}
-            if model_idx == self.notetype_combo.currentIndex():
-                # Use current UI mapping
-                for name, val in field_mapping.items():
-                    if val == "Nothing" or val is None:
-                        file_field_mapping[name] = None
-                    else:
-                        file_field_mapping[name] = val
-            else:
-                # Load saved mapping for this note type
-                model_info = self.model_infos[model_idx]
-                config = mw.addonManager.getConfig(self._get_config_name()) or {}
-                saved_mappings = config.get("field_mappings", {}).get(model_info.name, {})
-                for name, val in saved_mappings.items():
-                    if val == "Nothing" or val is None:
-                        file_field_mapping[name] = None
-                    else:
-                        file_field_mapping[name] = val
+        try:
+            for idx, details in enumerate(self.bulk_file_details):
+                content = details["content"]
+                model_idx = details["model_idx"]
 
-            try:
-                res = importer.do_import(
-                    content,
-                    dummy_deck_combo,
-                    self.deck_infos,
-                    dummy_notetype_combo,
-                    self.model_infos,
-                    dummy_header_check,
-                    dummy_delimiter_combo,
-                    allow_html=allow_html,
-                    existing_notes_index=existing_notes_index,
-                    match_scope_index=match_scope_index,
-                    tag_all=file_tag_all,
-                    tag_updated=tag_updated,
-                    field_mapping=file_field_mapping,
-                )
-                if res:
-                    total_added += res["added"]
-                    total_updated += res["updated"]
-                    total_skipped += res["skipped_empty"]
-                    success_count += 1
-                    status_text = f"✓ Added: {res['added']}, Updated: {res['updated']}"
-                    details["status"] = status_text
-                    self.import_tab_widget.bulk_table.setItem(idx, COL_STATUS, QTableWidgetItem(status_text))
-                else:
-                    details["status"] = "⚠ Failed"
+                if model_idx is None or not (0 <= model_idx < len(self.model_infos)):
+                    details["status"] = "Failed: No note type selected/picked"
                     self.import_tab_widget.bulk_table.setItem(idx, COL_STATUS, QTableWidgetItem(details["status"]))
-            except Exception as e:
-                details["status"] = f"⚠ Error: {str(e)}"
+                    self.progress_bar.setValue(idx + 1)
+                    continue
+
+                details["status"] = "Importing..."
                 self.import_tab_widget.bulk_table.setItem(idx, COL_STATUS, QTableWidgetItem(details["status"]))
-            
-            self.progress_bar.setValue(idx + 1)
-            QApplication.processEvents()
+                QApplication.processEvents()
+
+                # Per-file #html:/#tags: headers override the global settings.
+                allow_html = (
+                    bool(details["allow_html"])
+                    if details.get("allow_html") is not None
+                    else global_allow_html
+                )
+                file_tag_all = tag_all
+                if details.get("tags"):
+                    file_tag_all = (tag_all + " " + details["tags"]).strip()
+                selected_delim_idx = details.get("selected_delim_idx", 0)
+                dummy_deck_combo = DummyWidget(_index=deck_idx, _text=self.deck_combo.currentText())
+                dummy_notetype_combo = DummyWidget(_index=model_idx)
+                dummy_delimiter_combo = DummyWidget(
+                    _index=selected_delim_idx,
+                    _text=detector.delimiter_combo_text(selected_delim_idx),
+                )
+                dummy_header_check = DummyWidget(_checked=header_checked)
+
+                # Determine mapping for this specific file
+                file_field_mapping = {}
+                if model_idx == self.notetype_combo.currentIndex():
+                    # Use current UI mapping
+                    for name, val in field_mapping.items():
+                        if val == "Nothing" or val is None:
+                            file_field_mapping[name] = None
+                        else:
+                            file_field_mapping[name] = val
+                else:
+                    # Load saved mapping for this note type
+                    model_info = self.model_infos[model_idx]
+                    config = mw.addonManager.getConfig(self._get_config_name()) or {}
+                    saved_mappings = config.get("field_mappings", {}).get(model_info.name, {})
+                    for name, val in saved_mappings.items():
+                        if val == "Nothing" or val is None:
+                            file_field_mapping[name] = None
+                        else:
+                            file_field_mapping[name] = val
+
+                try:
+                    res = importer.do_import(
+                        content,
+                        dummy_deck_combo,
+                        self.deck_infos,
+                        dummy_notetype_combo,
+                        self.model_infos,
+                        dummy_header_check,
+                        dummy_delimiter_combo,
+                        allow_html=allow_html,
+                        existing_notes_index=existing_notes_index,
+                        match_scope_index=match_scope_index,
+                        tag_all=file_tag_all,
+                        tag_updated=tag_updated,
+                        field_mapping=file_field_mapping,
+                    )
+                    if res:
+                        total_added += res["added"]
+                        total_updated += res["updated"]
+                        total_skipped += res["skipped_empty"]
+                        success_count += 1
+                        status_text = f"✓ Added: {res['added']}, Updated: {res['updated']}"
+                        details["status"] = status_text
+                        self.import_tab_widget.bulk_table.setItem(idx, COL_STATUS, QTableWidgetItem(status_text))
+                    else:
+                        details["status"] = "⚠ Failed"
+                        self.import_tab_widget.bulk_table.setItem(idx, COL_STATUS, QTableWidgetItem(details["status"]))
+                except Exception as e:
+                    details["status"] = f"⚠ Error: {str(e)}"
+                    self.import_tab_widget.bulk_table.setItem(idx, COL_STATUS, QTableWidgetItem(details["status"]))
+
+                self.progress_bar.setValue(idx + 1)
+                QApplication.processEvents()
+        finally:
+            # Always re-enable main UI buttons even if an unexpected error occurs
+            self.import_tab_widget.quick_btn.setEnabled(True)
+            self.import_tab_widget.remove_btn.setEnabled(True)
+            self.import_tab_widget.cancel_btn.setEnabled(True)
+            self.import_tab_widget.browse_btn.setEnabled(True)
+            self.progress_bar.setVisible(False)
 
         summary = f"Imported {success_count}/{len(self.file_paths)} files. Added {total_added} notes, updated {total_updated}."
         self.status_label.setText(summary)
-        
-        # Re-enable main UI buttons
-        self.import_tab_widget.quick_btn.setEnabled(True)
-        self.import_tab_widget.remove_btn.setEnabled(True)
-        self.import_tab_widget.cancel_btn.setEnabled(True)
-        self.import_tab_widget.browse_btn.setEnabled(True)
-        self.progress_bar.setVisible(False)
+
+        if self.deck_lock_check.isChecked() and self.locked_deck_name:
+            self.deck_combo.setCurrentText(self.locked_deck_name)
         
         # Refresh history tab if it exists
         try:
@@ -1585,6 +1700,7 @@ class CSVImportPlusDialog(QDialog):
             widget = item.widget()
             if widget is not None:
                 widget.deleteLater()
+        self.mapping_dropdowns = {}
 
         # 2. Get current note type
         model_idx = self.notetype_combo.currentIndex()
@@ -1673,13 +1789,15 @@ class CSVImportPlusDialog(QDialog):
                     or ","
                 )
             else:
-                delimiter = importer.get_delimiter(self.delimiter_combo, content)
+                delimiter = importer.get_delimiter(
+                    self.delimiter_combo, content, raw_content=raw
+                )
         except Exception:
             delimiter = ","
             
         try:
             reader = csv.reader(io.StringIO(content), delimiter=delimiter)
-            rows = [r for r in reader if r]
+            rows = [r for r in reader if any(c.strip() for c in r)]
             if not rows:
                 return []
             first_row = rows[0]

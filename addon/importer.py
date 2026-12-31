@@ -1,10 +1,11 @@
 # -*- coding: utf-8 -*-
 
 import csv
+import datetime
+import html
 import io
 import os
 import tempfile
-import datetime
 
 try:
     from aqt import mw
@@ -56,6 +57,16 @@ def _ensure_import_dialog_cleanup_hook() -> None:
     _IMPORT_DIALOG_HOOKED = True
 
 
+def _has_latest_importer() -> bool:
+    if mw is None:
+        return False
+    try:
+        from aqt.import_export.importing import import_file  # noqa: F401
+        return True
+    except Exception:
+        return False
+
+
 def _open_with_latest_importer(path: str) -> bool:
     if mw is None:
         return False
@@ -89,20 +100,29 @@ def open_with_default_importer(raw_content, deck_combo, deck_infos):
         except Exception:
             pass
 
-    # Write a temp CSV and let Anki's importer handle it
-    csv_content = detector.strip_directive_lines(raw_content)
+    # Modern Anki natively parses #separator/#html/#notetype/#tags headers;
+    # only strip directives when falling back to the legacy importer.
+    use_latest = _has_latest_importer()
+    csv_content = (
+        raw_content.lstrip("\ufeff")
+        if use_latest
+        else detector.strip_directive_lines(raw_content)
+    )
     try:
         fd, path = tempfile.mkstemp(
             prefix="anki_csv_import_plus_", suffix=".csv", text=True
         )
         try:
             with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
+                fd = -1
                 f.write(csv_content)
         except Exception as e:
-            try:
-                os.close(fd)
-            except Exception:
-                pass
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except Exception:
+                    pass
+            _safe_unlink(path)
             showWarning(f"Could not write temp CSV: {e}")
             return
     except Exception as e:
@@ -127,6 +147,35 @@ def open_with_default_importer(raw_content, deck_combo, deck_infos):
             _safe_unlink(path)
 
 
+def _format_field_value(raw_val: str, allow_html: bool) -> str:
+    val_str = raw_val.strip()
+    if not allow_html:
+        val_str = html.escape(val_str)
+    return val_str.replace("\r\n", "<br>").replace("\n", "<br>").replace("\r", "<br>")
+
+
+def _apply_row_tags(note, row, field_names, field_mapping, extra_tags):
+    if field_mapping:
+        tags_col_idx = field_mapping.get("Tags")
+        if tags_col_idx is not None and 0 <= tags_col_idx < len(row):
+            tags_val = row[tags_col_idx].strip()
+            if tags_val:
+                for t in tags_val.split():
+                    if t not in note.tags:
+                        note.tags.append(t)
+    else:
+        if len(row) > len(field_names):
+            tags = row[-1].strip()
+            if tags:
+                for t in tags.split():
+                    if t not in note.tags:
+                        note.tags.append(t)
+
+    for tag in extra_tags:
+        if tag not in note.tags:
+            note.tags.append(tag)
+
+
 def do_import(
     raw_content,
     deck_combo,
@@ -146,6 +195,7 @@ def do_import(
         showWarning("Provide CSV via Paste or choose a CSV file first.")
         return
 
+    directives = detector.extract_directives(raw_content)
     csv_content = detector.strip_directive_lines(raw_content)
 
     deck_idx = deck_combo.currentIndex()
@@ -212,19 +262,26 @@ def do_import(
                 db_rows = mw.col.db.all(
                     "select id, flds from notes where mid = ?", model_id
                 )
-            
+
             for nid, flds in db_rows:
-                first_fld = flds.split("\x1f")[0]
-                existing_notes[first_fld.strip()] = nid
+                first_fld = flds.split("\x1f")[0].strip()
+                if first_fld:
+                    existing_notes[first_fld] = nid
 
         added = 0
         updated = 0
         skipped_empty = 0
         notes_to_add = []
         notes_to_update = []
+        pending_updates_by_id = {}
+        seen_new_keys = set()
 
-        tags_all_list = [t for t in tag_all.strip().split() if t]
-        tags_updated_list = [t for t in tag_updated.strip().split() if t]
+        # Merge #tags: header with UI tag_all without duplicates.
+        combined_tag_all = " ".join(
+            part for part in (tag_all, directives.get("tags", "")) if part
+        )
+        tags_all_list = list(dict.fromkeys(t for t in combined_tag_all.strip().split() if t))
+        tags_updated_list = list(dict.fromkeys(t for t in tag_updated.strip().split() if t))
 
         for row in rows:
             if not row or all(not c.strip() for c in row):
@@ -232,150 +289,122 @@ def do_import(
                 continue
 
             # Determine key (first field processed)
-            first_field_col_idx = 0
             if field_mapping and len(field_names) > 0:
-                mapped_idx = field_mapping.get(field_names[0])
-                if mapped_idx is not None:
-                    first_field_col_idx = mapped_idx
-
-            first_val = row[first_field_col_idx].strip() if len(row) > first_field_col_idx else ""
-            if not allow_html:
-                import html
-                first_val_processed = html.escape(first_val).replace("\r\n", "<br>").replace("\n", "<br>")
+                first_field_col_idx = field_mapping.get(field_names[0])
             else:
-                first_val_processed = first_val.replace("\r\n", "<br>").replace("\n", "<br>")
+                first_field_col_idx = 0
 
-            existing_note_id = existing_notes.get(first_val_processed)
+            if first_field_col_idx is not None and 0 <= first_field_col_idx < len(row):
+                first_val_processed = _format_field_value(row[first_field_col_idx], allow_html)
+            else:
+                first_val_processed = ""
+
+            existing_note_id = existing_notes.get(first_val_processed) if first_val_processed else None
 
             if existing_note_id is not None:
                 if existing_notes_index == 1:
                     # Preserve: do nothing, skip this row
                     continue
                 elif existing_notes_index == 0:
-                    # Update: update existing note
+                    # Update: update existing note (reuse in-flight note if matched again)
                     try:
-                        note = mw.col.get_note(existing_note_id)
+                        note = pending_updates_by_id.get(existing_note_id)
+                        is_new_pending = note is None
+                        if is_new_pending:
+                            note = mw.col.get_note(existing_note_id)
                         if field_mapping:
                             for f_idx, f_name in enumerate(field_names):
                                 col_idx = field_mapping.get(f_name)
-                                if col_idx is not None and col_idx < len(row):
-                                    val_str = row[col_idx].strip()
-                                    if not allow_html:
-                                        import html
-                                        val_str = html.escape(val_str)
-                                    val_str = val_str.replace("\r\n", "<br>").replace("\n", "<br>")
-                                    note.fields[f_idx] = val_str
+                                if col_idx is not None and 0 <= col_idx < len(row):
+                                    note.fields[f_idx] = _format_field_value(row[col_idx], allow_html)
                         else:
                             for i, val in enumerate(row[: len(field_names)]):
-                                val_str = val.strip()
-                                if not allow_html:
-                                    import html
-                                    val_str = html.escape(val_str)
-                                val_str = val_str.replace("\r\n", "<br>").replace("\n", "<br>")
-                                note.fields[i] = val_str
+                                note.fields[i] = _format_field_value(val, allow_html)
 
-                        # Add tags
-                        for tag in tags_all_list + tags_updated_list:
-                            if tag not in note.tags:
-                                note.tags.append(tag)
+                        _apply_row_tags(
+                            note,
+                            row,
+                            field_names,
+                            field_mapping,
+                            tags_all_list + tags_updated_list,
+                        )
 
-                        notes_to_update.append(note)
+                        if is_new_pending:
+                            pending_updates_by_id[existing_note_id] = note
+                            notes_to_update.append(note)
                         continue
                     except Exception:
                         pass
+
+            # In Preserve mode, also skip duplicate keys within the same CSV batch
+            if existing_notes_index == 1 and first_val_processed:
+                if first_val_processed in seen_new_keys:
+                    continue
+                seen_new_keys.add(first_val_processed)
 
             # Duplicate/Create New Note
             note = mw.col.new_note(notetype)
             if field_mapping:
                 for f_idx, f_name in enumerate(field_names):
                     col_idx = field_mapping.get(f_name)
-                    if col_idx is not None and col_idx < len(row):
-                        val_str = row[col_idx].strip()
-                        if not allow_html:
-                            import html
-                            val_str = html.escape(val_str)
-                        val_str = val_str.replace("\r\n", "<br>").replace("\n", "<br>")
-                        note.fields[f_idx] = val_str
+                    if col_idx is not None and 0 <= col_idx < len(row):
+                        note.fields[f_idx] = _format_field_value(row[col_idx], allow_html)
             else:
                 for i, val in enumerate(row[: len(field_names)]):
-                    val_str = val.strip()
-                    if not allow_html:
-                        import html
-                        val_str = html.escape(val_str)
-                    val_str = val_str.replace("\r\n", "<br>").replace("\n", "<br>")
-                    note.fields[i] = val_str
+                    note.fields[i] = _format_field_value(val, allow_html)
 
-            if field_mapping:
-                tags_col_idx = field_mapping.get("Tags")
-                if tags_col_idx is not None and tags_col_idx < len(row):
-                    tags_val = row[tags_col_idx].strip()
-                    if tags_val:
-                        for t in tags_val.split():
-                            if t not in note.tags:
-                                note.tags.append(t)
-            else:
-                if len(row) > len(field_names):
-                    tags = row[-1].strip()
-                    if tags:
-                        for t in tags.split():
-                            if t not in note.tags:
-                                note.tags.append(t)
-
-            for tag in tags_all_list:
-                if tag not in note.tags:
-                    note.tags.append(tag)
+            _apply_row_tags(note, row, field_names, field_mapping, tags_all_list)
 
             notes_to_add.append(note)
 
-        mw.progress.start()
-        
-        # Merge operations in modern Anki for native batch Ctrl+Z
-        use_bulk_undo = hasattr(mw.col, "add_custom_undo_entry") and hasattr(mw.col, "merge_undo_entries")
-        undo_entry = None
-        if use_bulk_undo:
-            try:
-                undo_entry = mw.col.add_custom_undo_entry("CSV Import")
-            except Exception:
-                pass
-        else:
-            mw.checkpoint("CSV Import Plus")
-
         added_cards_previews = []
+        mw.progress.start()
+        try:
+            # Merge operations in modern Anki for native batch Ctrl+Z
+            use_bulk_undo = hasattr(mw.col, "add_custom_undo_entry") and hasattr(mw.col, "merge_undo_entries")
+            undo_entry = None
+            if use_bulk_undo:
+                try:
+                    undo_entry = mw.col.add_custom_undo_entry("CSV Import")
+                except Exception:
+                    pass
+            else:
+                mw.checkpoint("CSV Import Plus")
 
-        # Save updated notes
-        for note in notes_to_update:
-            try:
-                if hasattr(mw.col, "update_note"):
-                    mw.col.update_note(note)
-                else:
-                    note.flush()
-                updated += 1
-                if len(note.fields) > 0:
-                    added_cards_previews.append({"id": note.id, "preview": note.fields[0]})
-                else:
-                    added_cards_previews.append({"id": note.id, "preview": "Updated Note"})
-            except Exception:
-                pass
+            # Save updated notes
+            for note in notes_to_update:
+                try:
+                    if hasattr(mw.col, "update_note"):
+                        mw.col.update_note(note)
+                    else:
+                        note.flush()
+                    updated += 1
+                    if len(note.fields) > 0:
+                        added_cards_previews.append({"id": note.id, "preview": note.fields[0]})
+                    else:
+                        added_cards_previews.append({"id": note.id, "preview": "Updated Note"})
+                except Exception:
+                    pass
 
-        # Save new notes
-        for note in notes_to_add:
-            try:
-                mw.col.add_note(note, deck_id)
-                added += 1
-                if len(note.fields) > 0:
-                    added_cards_previews.append({"id": note.id, "preview": note.fields[0]})
-                else:
-                    added_cards_previews.append({"id": note.id, "preview": "Empty Note"})
-            except Exception as e:
-                pass
+            # Save new notes
+            for note in notes_to_add:
+                try:
+                    mw.col.add_note(note, deck_id)
+                    added += 1
+                    if len(note.fields) > 0:
+                        added_cards_previews.append({"id": note.id, "preview": note.fields[0]})
+                    else:
+                        added_cards_previews.append({"id": note.id, "preview": "Empty Note"})
+                except Exception:
+                    pass
 
-        if use_bulk_undo and undo_entry is not None:
-            try:
-                mw.col.merge_undo_entries(undo_entry)
-            except Exception:
-                pass
-
-        mw.progress.finish()
+            if use_bulk_undo and undo_entry is not None:
+                try:
+                    mw.col.merge_undo_entries(undo_entry)
+                except Exception:
+                    pass
+        finally:
+            mw.progress.finish()
         mw.reset()
 
         deck_name = deck_combo.currentText()

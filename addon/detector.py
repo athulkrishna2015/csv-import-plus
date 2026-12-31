@@ -7,23 +7,33 @@ import re
 from aqt import mw
 
 
+def _strip_bom(content: str) -> str:
+    return (content or "").lstrip("\ufeff")
+
+
 def extract_directives(content: str) -> dict:
     directives = {}
-    for line in content.splitlines():
+    for line in _strip_bom(content).splitlines():
         if not line.strip():
             continue
         if not line.lstrip().startswith("#"):
             break
-        m = re.match(r"^\s*#\s*([A-Za-z0-9_\-]+)\s*:\s*(.+?)\s*$", line)
+        m = re.match(r"^\s*#\s*([A-Za-z0-9_\-]+)\s*:(.*)$", line)
         if m:
-            directives[m.group(1).lower()] = m.group(2)
+            key = m.group(1).lower()
+            raw_val = m.group(2)
+            val = raw_val.strip()
+            if not val and key == "separator" and raw_val in (" ", "\t"):
+                val = raw_val
+            if val:
+                directives[key] = val
     return directives
 
 
 def strip_directive_lines(content: str) -> str:
     out = []
     skipping = True
-    for line in content.splitlines():
+    for line in _strip_bom(content).splitlines():
         if skipping and line.strip().startswith("#"):
             continue
         skipping = skipping and not line.strip()
@@ -40,11 +50,11 @@ def normalize_name(s: str) -> str:
 
 
 def detect_cloze_in_text(content: str) -> bool:
-    return bool(re.search(r"{{c\d+::", content))
+    return bool(re.search(r"\{\{c\d+::", content or "", re.IGNORECASE))
 
 
 def find_model_index_by_name(model_infos, name: str):
-    if not name:
+    if not name or not model_infos:
         return None
     target = name.strip().lower()
     alias_map = {
@@ -60,6 +70,16 @@ def find_model_index_by_name(model_infos, name: str):
     return None
 
 
+def count_non_empty_rows(content: str, delimiter: str) -> int:
+    if not content:
+        return 0
+    try:
+        reader = csv.reader(io.StringIO(content), delimiter=delimiter)
+        return sum(1 for row in reader if any(c.strip() for c in row))
+    except Exception:
+        return 0
+
+
 def detect_csv_format(content: str):
     sample = content[:2048]
     try:
@@ -68,19 +88,18 @@ def detect_csv_format(content: str):
         delimiter = dialect.delimiter
     except Exception:
         delimiter = fallback_delimiter_detection(sample)
-    reader = csv.reader(io.StringIO(content), delimiter=delimiter)
-    rows = sum(1 for _ in reader)
+    rows = count_non_empty_rows(content, delimiter)
     return delimiter, rows
 
 
 def fallback_delimiter_detection(sample: str):
-    lines = sample.split("\n")[:5]
+    lines = [line for line in sample.splitlines() if line.strip()][:5]
     if not lines:
         return ","
     delims = [",", "\t", ";", "|"]
     delimiter_counts = {}
     for d in delims:
-        counts = [line.count(d) for line in lines if line.strip()]
+        counts = [line.count(d) for line in lines]
         if counts:
             avg = sum(counts) / len(counts)
             if len(set(counts)) == 1 and counts[0] > 0:
@@ -103,6 +122,8 @@ def get_delimiter_name(delimiter: str):
         "\t": "Tab",
         ";": "Semicolon (;)",
         "|": "Pipe (|)",
+        ":": "Colon (:)",
+        " ": "Space",
     }
     return names.get(delimiter, f"'{delimiter}'")
 
@@ -131,6 +152,8 @@ def get_directive_delimiter(content: str):
     value = extract_directives(content).get("separator", "")
     if not value:
         return None
+    if value in (" ", "\t"):
+        return value
     key = value.strip().lower()
     if key in _SEPARATOR_NAMES:
         return _SEPARATOR_NAMES[key]
@@ -155,6 +178,17 @@ def delimiter_combo_index(delimiter: str):
     return {",": 1, "\t": 2, ";": 3, "|": 4}.get(delimiter)
 
 
+def delimiter_combo_text(combo_idx: int) -> str:
+    """Display label in a CSV delimiter dropdown for a given combo index."""
+    return {
+        0: "Auto-detect",
+        1: "Comma (,)",
+        2: "Tab",
+        3: "Semicolon (;)",
+        4: "Pipe (|)",
+    }.get(combo_idx, "Auto-detect")
+
+
 def detect_content(content: str, model_infos=None, header_check=None,
                    auto_delimiter: bool = True, auto_notetype: bool = True):
     """Single shared detector used by paste, clipboard, and file drops.
@@ -165,7 +199,7 @@ def detect_content(content: str, model_infos=None, header_check=None,
     cloze lines), and never lets a no-separator sample fall back to comma
     when a directive forced a delimiter.
     """
-    raw = content or ""
+    raw = _strip_bom(content)
     directives = extract_directives(raw)
     stripped = strip_directive_lines(raw)
 
@@ -176,11 +210,7 @@ def detect_content(content: str, model_infos=None, header_check=None,
     rows_count = 0
     if directive_delimiter is not None:
         delimiter = directive_delimiter
-        try:
-            reader = csv.reader(io.StringIO(stripped), delimiter=delimiter)
-            rows_count = sum(1 for _ in reader)
-        except Exception:
-            rows_count = 0
+        rows_count = count_non_empty_rows(stripped, delimiter)
     elif auto_delimiter:
         try:
             detected_delimiter, rows_count = detect_csv_format(stripped)
@@ -190,11 +220,7 @@ def detect_content(content: str, model_infos=None, header_check=None,
             rows_count = 0
     else:
         delimiter = ","
-        try:
-            reader = csv.reader(io.StringIO(stripped), delimiter=delimiter)
-            rows_count = sum(1 for _ in reader)
-        except Exception:
-            rows_count = 0
+        rows_count = count_non_empty_rows(stripped, delimiter)
 
     model_idx = None
     model_name = None
@@ -241,10 +267,25 @@ def detect_content(content: str, model_infos=None, header_check=None,
     }
 
 
-def auto_pick_note_type(content: str, delimiter: str, model_infos, header_check):
+def _find_cloze_model_index(model_infos):
+    cloze_idx = find_model_index_by_name(model_infos, "Cloze")
+    if cloze_idx is not None:
+        return cloze_idx
+    # Fallback for localized/renamed Cloze note types (Anki MODEL_CLOZE == 1).
+    for idx, m in enumerate(model_infos or []):
+        try:
+            nt = mw.col.models.get(m.id)
+            if nt and nt.get("type") == 1:
+                return idx
+        except Exception:
+            continue
+    return None
+
+
+def auto_pick_note_type(content: str, delimiter: str, model_infos, header_check=None):
     # Prefer Cloze if we detect cloze patterns
     if detect_cloze_in_text(content):
-        cloze_idx = find_model_index_by_name(model_infos, "Cloze")
+        cloze_idx = _find_cloze_model_index(model_infos)
         if cloze_idx is not None:
             try:
                 cloze_model = mw.col.models.get(model_infos[cloze_idx].id)
@@ -254,7 +295,7 @@ def auto_pick_note_type(content: str, delimiter: str, model_infos, header_check)
                     cloze_idx,
                 )
             except Exception:
-                pass  # fall through
+                return (model_infos[cloze_idx].name, None, cloze_idx)
 
     try:
         reader = csv.reader(io.StringIO(content), delimiter=delimiter)
@@ -266,7 +307,7 @@ def auto_pick_note_type(content: str, delimiter: str, model_infos, header_check)
         return None, None, None
 
     # Header guess
-    header_hint = header_check.isChecked()
+    header_hint = bool(header_check.isChecked()) if header_check is not None else False
     try:
         sniffer = csv.Sniffer()
         has_header_guess = sniffer.has_header(content[:2048])

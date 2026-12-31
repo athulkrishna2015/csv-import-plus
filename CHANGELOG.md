@@ -2,6 +2,18 @@
 
 All notable changes to this project will be documented in this file.
 
+### [4.0.0] - 2026-12-31
+
+- **Fixed**: Bulk import now honors manual per-row delimiter overrides in the bulk table (they were previously ignored and always auto-detected).
+- **Fixed**: UTF-8 BOM files no longer break `#separator`/`#html`/`#notetype` directive headers; directives are detected and stripped instead of leaking in as data rows.
+- **Fixed**: Single-file bulk mode and the main Import Settings stay in sync both ways — Note Type, Field separator, and Field Mapping update together, per-row overrides survive settings changes and adding/removing files, and a dropped file without `#separator:` no longer inherits the previous file's delimiter.
+- **Fixed**: Quick Import Clipboard now accepts single-field Cloze CSV and files with `#notetype:`/`#separator:` directives.
+- **Fixed**: `#tags:` directives apply in paste, Browse, and Quick Clipboard modes (not just bulk), and the CSV `Tags` column is applied in Update mode.
+- **Fixed**: Non-dropdown `#separator:` values (e.g. `colon`, `space`, tab) display correctly instead of as `Comma (,)`, and removing a `#separator:` directive resets the delimiter to Auto-detect.
+- **Fixed**: `Ctrl+Z`/`Ctrl+Y` while typing in the CSV editor no longer undo/redo Anki's collection.
+- **Fixed**: Supporter opt-out checkbox now works in AnkiWeb installs.
+- **Improved**: Case-insensitive and localized Cloze detection, blank lines excluded from row counts, progress dialog and bulk-import buttons always reset on errors, duplicate handling when field 0 is unmapped or repeated in a batch, Anki headers preserved for the modern importer, locked deck applied on startup and after bulk import, and drag-and-drop rejects directories.
+
 ### [3.5.2] - 2026-12-31
 
 - **Fixed**: Paste mode and drag-and-drop (bulk table) detection now share one detector, so `#notetype`, `#separator`, `#html`, and `#tags` file headers behave identically in both. A single dropped file also syncs the main Note Type, field separator, Allow HTML, and field mapping. Bulk row counts no longer include directive lines.
