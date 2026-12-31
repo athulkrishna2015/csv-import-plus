@@ -26,6 +26,7 @@ It is designed to be a faster alternative to the built-in Anki importer for comm
 - **Anki Import Dialog**: Open Anki's current import screen from the main tab for advanced field mapping and options.
 - **Session History Tab**: Keep track of imported card batches, review cards visually, and utilize the robust multi-selection feature (Ctrl/Shift + Click) to natively locate cards in the browser ("Browse Selected") or eradicate them altogether ("Delete Selected" / "Delete Batch").
 - **Persistent Memory**: Opt-in to remember your session history across dialog checks via Advanced options, safely paired alongside overarching configuration memory across Anki restarts.
+- **BetterSearch Filters (optional)**: If the [BetterSearch](https://ankiweb.net/shared/info/1052724801) add-on (1052724801) is installed, **Filter…** buttons appear next to Target Deck, Note Type, Tag all notes, and Tag updated notes, letting you fuzzy-filter and pick decks, note types, and tags with BetterSearch's filter dialog. The buttons stay hidden when BetterSearch is not installed.
 
 ## AI Assistants for CSV Generation
 

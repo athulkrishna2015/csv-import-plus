@@ -312,6 +312,12 @@ class ImportTab(QWidget):
         
         deck_row.addWidget(self.deck_combo, 1)
 
+        self.deck_filter_btn = QPushButton("Filter…")
+        self.deck_filter_btn.setToolTip("Pick target deck using BetterSearch (1052724801) filter dialog.")
+        self.deck_filter_btn.clicked.connect(self.on_pick_deck_filter)
+        self.deck_filter_btn.setVisible(False)
+        deck_row.addWidget(self.deck_filter_btn, 0)
+
         deck_tooltip = "Imported cards will be placed in this deck."
         deck_label = QLabel("Target Deck:")
         deck_label.setToolTip(deck_tooltip)
@@ -338,7 +344,18 @@ class ImportTab(QWidget):
         settings_form.addRow("Add Subdeck:", subdeck_container)
 
         # Note type combo
+        notetype_container = QWidget()
+        notetype_row = QHBoxLayout(notetype_container)
+        notetype_row.setContentsMargins(0, 0, 0, 0)
         self.notetype_combo = QComboBox()
+        notetype_row.addWidget(self.notetype_combo, 1)
+
+        self.notetype_filter_btn = QPushButton("Filter…")
+        self.notetype_filter_btn.setToolTip("Pick note type using BetterSearch (1052724801) filter dialog.")
+        self.notetype_filter_btn.clicked.connect(self.on_pick_notetype_filter)
+        self.notetype_filter_btn.setVisible(False)
+        notetype_row.addWidget(self.notetype_filter_btn, 0)
+
         notetype_tooltip = (
             "Newly-imported notes will have this note type, and only existing notes with this note type will be updated.\n\n"
             "You can choose which fields in the file correspond to which note type fields with the mapping tool."
@@ -346,7 +363,7 @@ class ImportTab(QWidget):
         notetype_label = QLabel("Note Type:")
         notetype_label.setToolTip(notetype_tooltip)
         self.notetype_combo.setToolTip(notetype_tooltip)
-        settings_form.addRow(notetype_label, self.notetype_combo)
+        settings_form.addRow(notetype_label, notetype_container)
 
         # Delimiter selector
         self.delimiter_combo = QComboBox()
@@ -429,26 +446,48 @@ class ImportTab(QWidget):
         settings_form.addRow(match_scope_label, self.match_scope_combo)
 
         # Tag all notes
+        tag_all_container = QWidget()
+        tag_all_row = QHBoxLayout(tag_all_container)
+        tag_all_row.setContentsMargins(0, 0, 0, 0)
         self.tag_all_edit = QLineEdit()
         self.tag_all_edit.setPlaceholderText("space-separated tags")
+        tag_all_row.addWidget(self.tag_all_edit, 1)
+
+        self.tag_all_filter_btn = QPushButton("Filter…")
+        self.tag_all_filter_btn.setToolTip("Pick tags using BetterSearch (1052724801) filter dialog.")
+        self.tag_all_filter_btn.clicked.connect(self.on_pick_tag_all_filter)
+        self.tag_all_filter_btn.setVisible(False)
+        tag_all_row.addWidget(self.tag_all_filter_btn, 0)
+
         tag_all_tooltip = (
             "These tags will be added to both newly-imported and updated notes."
         )
         self.tag_all_edit.setToolTip(tag_all_tooltip)
         tag_all_label = QLabel("Tag all notes:")
         tag_all_label.setToolTip(tag_all_tooltip)
-        settings_form.addRow(tag_all_label, self.tag_all_edit)
+        settings_form.addRow(tag_all_label, tag_all_container)
 
         # Tag updated notes
+        tag_updated_container = QWidget()
+        tag_updated_row = QHBoxLayout(tag_updated_container)
+        tag_updated_row.setContentsMargins(0, 0, 0, 0)
         self.tag_updated_edit = QLineEdit()
         self.tag_updated_edit.setPlaceholderText("space-separated tags")
+        tag_updated_row.addWidget(self.tag_updated_edit, 1)
+
+        self.tag_updated_filter_btn = QPushButton("Filter…")
+        self.tag_updated_filter_btn.setToolTip("Pick tags using BetterSearch (1052724801) filter dialog.")
+        self.tag_updated_filter_btn.clicked.connect(self.on_pick_tag_updated_filter)
+        self.tag_updated_filter_btn.setVisible(False)
+        tag_updated_row.addWidget(self.tag_updated_filter_btn, 0)
+
         tag_updated_tooltip = (
             "These tags will be added to any updated notes."
         )
         self.tag_updated_edit.setToolTip(tag_updated_tooltip)
         tag_updated_label = QLabel("Tag updated notes:")
         tag_updated_label.setToolTip(tag_updated_tooltip)
-        settings_form.addRow(tag_updated_label, self.tag_updated_edit)
+        settings_form.addRow(tag_updated_label, tag_updated_container)
 
         layout.addWidget(settings_group)
 
@@ -501,6 +540,22 @@ class ImportTab(QWidget):
     def on_create_subdeck(self):
         if hasattr(self.dialog, "create_subdeck"):
             self.dialog.create_subdeck()
+
+    def on_pick_deck_filter(self):
+        if hasattr(self.dialog, "pick_deck_with_bettersearch"):
+            self.dialog.pick_deck_with_bettersearch()
+
+    def on_pick_notetype_filter(self):
+        if hasattr(self.dialog, "pick_notetype_with_bettersearch"):
+            self.dialog.pick_notetype_with_bettersearch()
+
+    def on_pick_tag_all_filter(self):
+        if hasattr(self.dialog, "pick_tags_all_with_bettersearch"):
+            self.dialog.pick_tags_all_with_bettersearch()
+
+    def on_pick_tag_updated_filter(self):
+        if hasattr(self.dialog, "pick_tags_updated_with_bettersearch"):
+            self.dialog.pick_tags_updated_with_bettersearch()
 
     def on_delimiter_changed(self, index):
         if hasattr(self.dialog, "on_delimiter_changed"):

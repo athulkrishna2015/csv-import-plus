@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+### [4.1.0] - 2026-12-31
+
+- **Added**: Optional [BetterSearch](https://ankiweb.net/shared/info/1052724801) (1052724801) integration — when BetterSearch is installed, compact **Filter…** buttons appear next to **Target Deck**, **Note Type**, **Tag all notes**, and **Tag updated notes**, opening BetterSearch's fuzzy filter dialog (single-select for deck/note type, multi-select for tags, merged without duplicates). Buttons stay hidden when BetterSearch is not installed, and dedicated filter contexts keep BetterSearch's Card Browser settings untouched.
+
 ### [4.0.0] - 2026-12-31
 
 - **Fixed**: Bulk import now honors manual per-row delimiter overrides in the bulk table (they were previously ignored and always auto-detected).

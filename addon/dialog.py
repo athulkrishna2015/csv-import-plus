@@ -35,6 +35,7 @@ from aqt.qt import (
 )
 
 from . import anki_helpers
+from . import bettersearch_bridge
 from . import detector
 from . import importer
 from . import ui
@@ -124,6 +125,7 @@ class CSVImportPlusDialog(QDialog):
                 self.update_quick_clipboard_button_state
             )
         self.update_quick_clipboard_button_state()
+        self._update_bettersearch_buttons()
         self.load_config()
         self.allow_html_check.stateChanged.connect(lambda _: self.save_config())
         self.existing_notes_combo.currentIndexChanged.connect(lambda _: self.save_config())
@@ -606,6 +608,81 @@ class CSVImportPlusDialog(QDialog):
 
     def get_model_infos(self):
         return anki_helpers.get_model_infos()
+
+    # -------------------- BetterSearch (1052724801) filter dialogs --------------------
+    def _update_bettersearch_buttons(self):
+        available = bettersearch_bridge.is_available()
+        for btn_name in (
+            "deck_filter_btn",
+            "notetype_filter_btn",
+            "tag_all_filter_btn",
+            "tag_updated_filter_btn",
+        ):
+            btn = getattr(self, btn_name, None)
+            if btn is not None:
+                btn.setVisible(available)
+
+    def pick_deck_with_bettersearch(self):
+        deck_names = [d.name for d in self.deck_infos]
+        if not deck_names:
+            self.status_label.setText("⚠ No decks available to filter.")
+            return
+        selected = bettersearch_bridge.open_filter_dialog(
+            self,
+            deck_names,
+            "Select Target Deck",
+            context="csv_import_plus_deck",
+            multi_selection=False,
+        )
+        if not selected:
+            return
+        idx = self.deck_combo.findText(selected[0])
+        if idx >= 0:
+            self.deck_combo.setCurrentIndex(idx)
+
+    def pick_notetype_with_bettersearch(self):
+        model_names = [m.name for m in self.model_infos]
+        if not model_names:
+            self.status_label.setText("⚠ No note types available to filter.")
+            return
+        selected = bettersearch_bridge.open_filter_dialog(
+            self,
+            model_names,
+            "Select Note Type",
+            context="csv_import_plus_notetype",
+            multi_selection=False,
+        )
+        if not selected:
+            return
+        idx = self.notetype_combo.findText(selected[0])
+        if idx >= 0:
+            self.notetype_combo.setCurrentIndex(idx)
+
+    def _pick_tags_with_bettersearch(self, target_edit: QLineEdit, window_title: str):
+        try:
+            all_tags = sorted(mw.col.tags.all())
+        except Exception:
+            all_tags = []
+        if not all_tags:
+            self.status_label.setText("⚠ No tags found in collection.")
+            return
+        selected = bettersearch_bridge.open_filter_dialog(
+            self,
+            all_tags,
+            window_title,
+            context="csv_import_plus_tags",
+            multi_selection=True,
+        )
+        if not selected:
+            return
+        merged = bettersearch_bridge.merge_tags_text(target_edit.text(), selected)
+        target_edit.setText(merged)
+
+    def pick_tags_all_with_bettersearch(self):
+        self._pick_tags_with_bettersearch(self.tag_all_edit, "Select Tags for All Notes")
+
+    def pick_tags_updated_with_bettersearch(self):
+        self._pick_tags_with_bettersearch(self.tag_updated_edit, "Select Tags for Updated Notes")
 
     # -------------------- Source content --------------------
     def select_active_deck(self):

@@ -52,6 +52,10 @@ def setup_ui(self):
     self.match_scope_combo = self.import_tab_widget.match_scope_combo
     self.tag_all_edit = self.import_tab_widget.tag_all_edit
     self.tag_updated_edit = self.import_tab_widget.tag_updated_edit
+    self.deck_filter_btn = self.import_tab_widget.deck_filter_btn
+    self.notetype_filter_btn = self.import_tab_widget.notetype_filter_btn
+    self.tag_all_filter_btn = self.import_tab_widget.tag_all_filter_btn
+    self.tag_updated_filter_btn = self.import_tab_widget.tag_updated_filter_btn
     
     self.history_tree = self.history_tab_widget.history_tree
     self.browse_history_btn = self.history_tab_widget.browse_history_btn
