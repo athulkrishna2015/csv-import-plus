@@ -592,6 +592,68 @@ class TestImporterFunctional(unittest.TestCase):
         with config_path.open(encoding="utf-8") as f:
             self.assertIsInstance(json.load(f), dict)
 
+    def test_separator_html_directives_and_drop_parity(self):
+        # Regression: #separator/#html/#notetype must behave identically in
+        # paste mode and drag-and-drop (bulk) mode. The data lines have no
+        # semicolons (commas only inside cloze text), so a comma sniff would
+        # shred rows; the directive must force ';' and Cloze everywhere.
+        import aqt
+        aqt.mw.addonManager = types.SimpleNamespace(
+            getConfig=lambda *args: {},
+            writeConfig=lambda *args: None,
+            addonFromModule=lambda *args: "csv_import_plus_dev",
+            addonMeta=lambda *args: {},
+        )
+        import addon.dialog as dialog_mod
+        dialog_mod.mw = aqt.mw
+
+        from addon.dialog import CSVImportPlusDialog
+        from addon.tabs.import_tab import BULK_COLUMN_INDEX as CI
+
+        sample = (
+            "#separator:Semicolon\n#html:true\n#notetype:cloze\n"
+            "Line {{c1::one, two}} cloze\nLine {{c1::three}} cloze"
+        )
+        file_path = os.path.join(self.temp_dir, "directives.csv")
+        with open(file_path, "w", encoding="utf-8") as f:
+            f.write(sample)
+
+        dialog = CSVImportPlusDialog(None)
+        dialog.header_check.setChecked(False)
+
+        # --- Paste mode ---
+        dialog.csv_text.setPlainText(sample)
+        dialog.on_content_changed()
+        cloze_idx = dialog.notetype_combo.findText("Cloze")
+        self.assertGreaterEqual(cloze_idx, 0)
+        self.assertEqual(dialog.notetype_combo.currentIndex(), cloze_idx)
+        self.assertEqual(dialog.delimiter_combo.currentIndex(), 3)  # Semicolon (;)
+        self.assertTrue(dialog.allow_html_check.isChecked())
+        self.assertIn("Semicolon", dialog.status_label.text())
+        self.assertIn("2 row(s)", dialog.status_label.text())
+
+        # --- Drag-and-drop (bulk table) mode ---
+        dialog.load_files([file_path])
+        table = dialog.import_tab_widget.bulk_table
+        self.assertEqual(table.item(0, CI["rows"]).text(), "2")
+        row_model = table.cellWidget(0, CI["notetype"])
+        self.assertEqual(row_model.currentText(), "Cloze")
+        row_delim = table.cellWidget(0, CI["delimiter"])
+        self.assertEqual(row_delim.currentIndex(), 3)
+        # Main UI must stay in sync for a single dropped file.
+        self.assertEqual(dialog.notetype_combo.currentText(), "Cloze")
+        mapping_fields = list(getattr(dialog, "mapping_dropdowns", {}).keys())
+        self.assertNotIn("Front", mapping_fields)
+
+        # Import must produce Cloze notes with intact single fields.
+        dialog.do_import()
+        notes = [self.col.get_note(nid) for nid in self.col.find_notes("")]
+        self.assertEqual(len(notes), 2)
+        for note in notes:
+            self.assertEqual(note.note_type()["name"], "Cloze")
+            self.assertEqual(note.fields[0].count("{{c1::"), 1)
+        dialog.accept()
+
     def test_quick_import_clipboard_sequential_mapping(self):
         import aqt
         from aqt.qt import QApplication

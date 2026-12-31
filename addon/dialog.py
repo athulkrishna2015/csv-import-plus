@@ -710,50 +710,58 @@ class CSVImportPlusDialog(QDialog):
                 except Exception:
                     pass
             
-            # Detect formatting
-            delimiter = ","
-            rows_count = 0
-            if content:
-                try:
-                    delimiter, rows_count = detector.detect_csv_format(content)
-                except Exception:
-                    pass
-            
-            # Auto-pick model/note type
-            model_idx = None
-            
-            # Check for directive
-            directives = detector.extract_directives(content)
-            directive_nt_name = directives.get("notetype")
-            if directive_nt_name:
-                idx = detector.find_model_index_by_name(self.model_infos, directive_nt_name)
-                if idx is not None:
-                    model_idx = idx
-            
-            if model_idx is None and content:
-                best_name, best_fields, best_idx = detector.auto_pick_note_type(
-                    content, delimiter, self.model_infos, self.header_check
-                )
-                if best_idx is not None:
-                    model_idx = best_idx
-            
+            # Same shared detector as paste mode: strips #directives,
+            # honors #separator/#notetype/#html/#tags, counts data rows only.
+            detected = detector.detect_content(
+                content,
+                model_infos=self.model_infos,
+                header_check=self.header_check,
+                auto_delimiter=not self.disable_delimiter_auto_detect_check.isChecked(),
+                auto_notetype=not self.disable_notetype_auto_detect_check.isChecked(),
+            )
+            directive_delim_idx = detector.delimiter_combo_index(
+                detected.get("directive_delimiter")
+            )
+            selected_delim_idx = (
+                directive_delim_idx if directive_delim_idx is not None else 0
+            )
             created_ts = file_created_timestamp(path)
             self.bulk_file_details.append({
                 "path": path,
                 "content": content,
-                "delimiter": delimiter,
-                "model_idx": model_idx,
-                "rows_count": rows_count,
-                "selected_delim_idx": 0,
+                "delimiter": detected["delimiter"],
+                "model_idx": detected["model_idx"],
+                "rows_count": detected["rows_count"],
+                "selected_delim_idx": selected_delim_idx,
                 "created_ts": created_ts,
                 "created": created_ts,
                 "date_created": created_ts,
                 "status": "Ready",
+                "allow_html": detected.get("allow_html"),
+                "tags": detected.get("tags", ""),
             })
 
         # Apply the remembered/current sort before building rows so the
         # table (and a subsequent bulk import) follows it for the next load.
         self._apply_bulk_sort()
+
+        # With a single dropped file, keep the main dropdowns/mapping in
+        # sync so both views agree (paste mode does this automatically).
+        if len(self.bulk_file_details) == 1:
+            only = self.bulk_file_details[0]
+            if only.get("model_idx") is not None:
+                self.notetype_combo.blockSignals(True)
+                self.notetype_combo.setCurrentIndex(only["model_idx"])
+                self.notetype_combo.blockSignals(False)
+            if only.get("allow_html") is not None:
+                self.allow_html_check.blockSignals(True)
+                self.allow_html_check.setChecked(bool(only["allow_html"]))
+                self.allow_html_check.blockSignals(False)
+            if only.get("selected_delim_idx"):
+                self.delimiter_combo.blockSignals(True)
+                self.delimiter_combo.setCurrentIndex(only["selected_delim_idx"])
+                self.delimiter_combo.blockSignals(False)
+            self.update_field_mapping_ui()
 
         self.import_tab_widget.bulk_table.setRowCount(0)
         self.import_tab_widget.bulk_table.setRowCount(len(self.bulk_file_details))
@@ -872,25 +880,20 @@ class CSVImportPlusDialog(QDialog):
             details = self.bulk_file_details[row_idx]
             details["selected_delim_idx"] = combo_idx
             
-            # Recalculate delimiter and rows_count
-            content = details["content"]
+            # Recalculate delimiter and rows_count (directives stripped,
+            # via the same shared detector as paste mode).
+            detected = detector.detect_content(details["content"])
             delimiter = ","
             if combo_idx == 0: # Auto-detect
-                try:
-                    delimiter, _ = detector.detect_csv_format(content)
-                except Exception:
-                    pass
+                delimiter = detected.get("directive_delimiter") or detected.get("detected_delimiter") or ","
             else:
                 delim_map = {1: ",", 2: "\t", 3: ";", 4: "|"}
                 delimiter = delim_map.get(combo_idx, ",")
-                
             details["delimiter"] = delimiter
-            
-            # Re-read row count using selected delimiter
             rows_count = 0
-            if content:
+            if detected.get("content"):
                 try:
-                    reader = csv.reader(io.StringIO(content), delimiter=delimiter)
+                    reader = csv.reader(io.StringIO(detected["content"]), delimiter=delimiter)
                     rows_count = sum(1 for _ in reader)
                 except Exception:
                     pass
@@ -1093,42 +1096,36 @@ class CSVImportPlusDialog(QDialog):
             self.update_quick_clipboard_button_state()
             return
 
-        # Auto-detect delimiter and note type for clipboard content (respecting override settings)
+        # Auto-detect delimiter and note type for clipboard content (respecting
+        # override settings), via the same shared detector as paste/drops.
         disable_delim_detect = self.disable_delimiter_auto_detect_check.isChecked()
         disable_nt_detect = self.disable_notetype_auto_detect_check.isChecked()
         raw_stripped = detector.strip_directive_lines(raw)
+        detected = detector.detect_content(
+            raw,
+            model_infos=self.model_infos,
+            header_check=self.header_check,
+            auto_delimiter=not disable_delim_detect,
+            auto_notetype=not disable_nt_detect,
+        )
+        detected_delim = detected["delimiter"]
 
-        detected_delim = ","
         if not disable_delim_detect:
-            try:
-                detected_delim, _ = detector.detect_csv_format(raw_stripped)
-                delim_map = {",": 1, "\t": 2, ";": 3, "|": 4}
-                delim_idx = delim_map.get(detected_delim)
-                if delim_idx is not None:
-                    self.delimiter_combo.blockSignals(True)
-                    self.delimiter_combo.setCurrentIndex(delim_idx)
-                    self.delimiter_combo.blockSignals(False)
-            except Exception:
-                pass
+            if detected.get("allow_html") is not None:
+                self.allow_html_check.blockSignals(True)
+                self.allow_html_check.setChecked(bool(detected["allow_html"]))
+                self.allow_html_check.blockSignals(False)
+            chosen = detected.get("directive_delimiter") or detected.get("detected_delimiter")
+            delim_idx = detector.delimiter_combo_index(chosen)
+            if delim_idx is not None:
+                self.delimiter_combo.blockSignals(True)
+                self.delimiter_combo.setCurrentIndex(delim_idx)
+                self.delimiter_combo.blockSignals(False)
 
-        if not disable_nt_detect:
-            directives = detector.extract_directives(raw)
-            nt_name = directives.get("notetype")
-            best_idx = None
-            if nt_name:
-                best_idx = detector.find_model_index_by_name(self.model_infos, nt_name)
-            else:
-                delimiter = detected_delim
-                if disable_delim_detect:
-                    delimiter = importer.get_delimiter(self.delimiter_combo, raw_stripped)
-                (_, _, best_idx) = detector.auto_pick_note_type(
-                    raw_stripped, delimiter, self.model_infos, self.header_check
-                )
-            
-            if best_idx is not None:
-                self.notetype_combo.blockSignals(True)
-                self.notetype_combo.setCurrentIndex(best_idx)
-                self.notetype_combo.blockSignals(False)
+        if detected.get("model_idx") is not None:
+            self.notetype_combo.blockSignals(True)
+            self.notetype_combo.setCurrentIndex(detected["model_idx"])
+            self.notetype_combo.blockSignals(False)
 
         if self.confirm_clipboard_quick_import:
             summary = self._build_clipboard_import_summary(raw)
@@ -1298,41 +1295,49 @@ class CSVImportPlusDialog(QDialog):
                 self.delimiter_combo.setCurrentIndex(1)  # Comma (,)
                 self.delimiter_combo.blockSignals(False)
 
-        directives = detector.extract_directives(raw)
-        content = detector.strip_directive_lines(raw)
+        # Same shared detector as drag-and-drop/bulk mode.
+        try:
+            detected = detector.detect_content(
+                raw,
+                model_infos=self.model_infos,
+                header_check=self.header_check,
+                auto_delimiter=not disable_delim_detect,
+                auto_notetype=not disable_nt_detect,
+            )
+        except Exception as e:
+            self.status_label.setText(f"⚠ Detection failed: {str(e)}")
+            return
+        content = detected["content"]
+        directives = detected["directives"]
 
-        # Apply #notetype directive if present
-        forced_model_info = None
-        if not disable_nt_detect:
-            nt_name = directives.get("notetype")
-            if nt_name:
-                idx = detector.find_model_index_by_name(self.model_infos, nt_name)
-                if idx is not None:
-                    try:
-                        self.notetype_combo.setCurrentIndex(idx)
-                        forced_model_info = (
-                            self.model_infos[idx].name,
-                            len(mw.col.models.get(self.model_infos[idx].id)["flds"]),
-                        )
-                    except Exception:
-                        pass
+        # #html: header drives Allow HTML (unless auto-detection disabled).
+        if detected.get("allow_html") is not None and not disable_delim_detect:
+            self.allow_html_check.blockSignals(True)
+            self.allow_html_check.setChecked(bool(detected["allow_html"]))
+            self.allow_html_check.blockSignals(False)
 
-        # Live delimiter detection preview (updates even in manual mode).
-        detected_delimiter = None
-        detected_rows = 0
+        # #separator: header forces the delimiter (unless auto-detection
+        # is disabled); the Auto-detect label still previews both.
         if not disable_delim_detect:
             try:
-                detected_delimiter, detected_rows = detector.detect_csv_format(content)
-                detected_name = detector.get_delimiter_name(detected_delimiter)
-                self.delimiter_combo.setItemText(0, f"Auto-detect ({detected_name})")
-            except Exception as e:
-                try:
+                preview_delim = (
+                    detected.get("directive_delimiter")
+                    or detected.get("detected_delimiter")
+                )
+                if preview_delim:
+                    preview_name = detector.get_delimiter_name(preview_delim)
+                    self.delimiter_combo.setItemText(0, f"Auto-detect ({preview_name})")
+                else:
                     self.delimiter_combo.setItemText(0, "Auto-detect")
-                except Exception:
-                    pass
-                if self.delimiter_combo.currentIndex() == 0:
-                    self.status_label.setText(f"⚠ Detection failed: {str(e)}")
-                    return
+            except Exception:
+                pass
+            directive_idx = detector.delimiter_combo_index(
+                detected.get("directive_delimiter")
+            )
+            if directive_idx is not None:
+                self.delimiter_combo.blockSignals(True)
+                self.delimiter_combo.setCurrentIndex(directive_idx)
+                self.delimiter_combo.blockSignals(False)
         else:
             try:
                 self.delimiter_combo.setItemText(0, "Auto-detect")
@@ -1340,28 +1345,44 @@ class CSVImportPlusDialog(QDialog):
                 pass
 
         # Determine delimiter & rows used for preview/status and import settings.
-        if self.delimiter_combo.currentIndex() == 0:
-            delimiter = detected_delimiter if detected_delimiter is not None else ","
-            rows = detected_rows
-        else:
+        if disable_delim_detect:
             delimiter = importer.get_delimiter(self.delimiter_combo, content)
             try:
                 reader = csv.reader(io.StringIO(content), delimiter=delimiter)
                 rows = sum(1 for _ in reader)
             except Exception:
                 rows = 0
+        elif self.delimiter_combo.currentIndex() == 0:
+            delimiter = detected.get("detected_delimiter") or ","
+            rows = detected["rows_count"]
+        else:
+            delimiter = importer.get_delimiter(self.delimiter_combo, content)
+            try:
+                # Re-count with the (possibly manual) delimiter.
+                reader = csv.reader(io.StringIO(content), delimiter=delimiter)
+                rows = sum(1 for _ in reader)
+            except Exception:
+                rows = detected["rows_count"]
 
         delim_name = detector.get_delimiter_name(delimiter)
 
-        # Auto-pick note type if not forced
+        # Apply the detected/forced note type (directive wins over auto-pick).
+        forced_model_info = None
         detected_model = None
-        if not forced_model_info and not disable_nt_detect:
-            (best_name, best_fields, best_idx) = detector.auto_pick_note_type(
-                content, delimiter, self.model_infos, self.header_check
-            )
-            if best_idx is not None:
-                self.notetype_combo.setCurrentIndex(best_idx)
-                detected_model = (best_name, best_fields)
+        if detected.get("model_idx") is not None:
+            self.notetype_combo.blockSignals(True)
+            self.notetype_combo.setCurrentIndex(detected["model_idx"])
+            self.notetype_combo.blockSignals(False)
+            if detected.get("model_source") == "directive":
+                forced_model_info = (
+                    detected.get("model_name") or self.notetype_combo.currentText(),
+                    detected.get("field_count"),
+                )
+            else:
+                detected_model = (
+                    detected.get("model_name"),
+                    detected.get("field_count"),
+                )
 
         parts = []
         parts.append(f"✓ Detected: {delim_name} delimiter")
@@ -1430,6 +1451,7 @@ class CSVImportPlusDialog(QDialog):
         existing_notes_index = self.existing_notes_combo.currentIndex()
         match_scope_index = self.match_scope_combo.currentIndex()
         allow_html = self.allow_html_check.isChecked()
+        global_allow_html = allow_html
         header_checked = self.header_check.isChecked()
         tag_all = self.tag_all_edit.text()
         tag_updated = self.tag_updated_edit.text()
@@ -1472,6 +1494,15 @@ class CSVImportPlusDialog(QDialog):
             self.import_tab_widget.bulk_table.setItem(idx, COL_STATUS, QTableWidgetItem(details["status"]))
             QApplication.processEvents()
             
+            # Per-file #html:/#tags: headers override the global settings.
+            allow_html = (
+                bool(details["allow_html"])
+                if details.get("allow_html") is not None
+                else global_allow_html
+            )
+            file_tag_all = tag_all
+            if details.get("tags"):
+                file_tag_all = (tag_all + " " + details["tags"]).strip()
             dummy_deck_combo = DummyWidget(_index=deck_idx, _text=self.deck_combo.currentText())
             dummy_notetype_combo = DummyWidget(_index=model_idx)
             dummy_delimiter_combo = DummyWidget(_index=details.get("selected_delim_idx", 0), _text="Auto-detect")
@@ -1509,7 +1540,7 @@ class CSVImportPlusDialog(QDialog):
                     allow_html=allow_html,
                     existing_notes_index=existing_notes_index,
                     match_scope_index=match_scope_index,
-                    tag_all=tag_all,
+                    tag_all=file_tag_all,
                     tag_updated=tag_updated,
                     field_mapping=file_field_mapping,
                 )
@@ -1635,7 +1666,12 @@ class CSVImportPlusDialog(QDialog):
         delimiter = ","
         try:
             if self.delimiter_combo.currentIndex() == 0:
-                delimiter, _ = detector.detect_csv_format(content)
+                detected = detector.detect_content(raw)
+                delimiter = (
+                    detected.get("directive_delimiter")
+                    or detected.get("detected_delimiter")
+                    or ","
+                )
             else:
                 delimiter = importer.get_delimiter(self.delimiter_combo, content)
         except Exception:

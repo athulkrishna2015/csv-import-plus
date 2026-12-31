@@ -107,6 +107,140 @@ def get_delimiter_name(delimiter: str):
     return names.get(delimiter, f"'{delimiter}'")
 
 
+# Anki file headers (Anki manual > Importing > Text files > File Headers):
+# #separator / #html / #notetype / #tags / #columns / #deck ...
+# Values are case-insensitive; separator also accepts the literal character.
+_SEPARATOR_NAMES = {
+    "comma": ",",
+    "semicolon": ";",
+    "tab": "\t",
+    "pipe": "|",
+    "colon": ":",
+    "space": " ",
+    ",": ",",
+    ";": ";",
+    "\t": "\t",
+    "|": "|",
+    ":": ":",
+    " ": " ",
+}
+
+
+def get_directive_delimiter(content: str):
+    """Delimiter forced by a #separator: header, or None to auto-detect."""
+    value = extract_directives(content).get("separator", "")
+    if not value:
+        return None
+    key = value.strip().lower()
+    if key in _SEPARATOR_NAMES:
+        return _SEPARATOR_NAMES[key]
+    if len(value.strip()) == 1:
+        return value.strip()
+    return None
+
+
+def get_directive_bool(content: str, key: str):
+    """Boolean forced by a #<key>: header (true/false), or None if absent."""
+    value = extract_directives(content).get((key or "").lower(), "")
+    text = value.strip().lower()
+    if text in ("true", "1", "yes", "on"):
+        return True
+    if text in ("false", "0", "no", "off"):
+        return False
+    return None
+
+
+def delimiter_combo_index(delimiter: str):
+    """Index into a CSV delimiter dropdown for a literal delimiter char."""
+    return {",": 1, "\t": 2, ";": 3, "|": 4}.get(delimiter)
+
+
+def detect_content(content: str, model_infos=None, header_check=None,
+                   auto_delimiter: bool = True, auto_notetype: bool = True):
+    """Single shared detector used by paste, clipboard, and file drops.
+
+    Always strips #directive lines before counting/sniffing/auto-picking,
+    honors #separator/#notetype/#html/#tags headers, drops the separator
+    from sniffing when the data has no per-line separator (e.g. one-field
+    cloze lines), and never lets a no-separator sample fall back to comma
+    when a directive forced a delimiter.
+    """
+    raw = content or ""
+    directives = extract_directives(raw)
+    stripped = strip_directive_lines(raw)
+
+    directive_delimiter = (
+        get_directive_delimiter(raw) if auto_delimiter else None
+    )
+    detected_delimiter = None
+    rows_count = 0
+    if directive_delimiter is not None:
+        delimiter = directive_delimiter
+        try:
+            reader = csv.reader(io.StringIO(stripped), delimiter=delimiter)
+            rows_count = sum(1 for _ in reader)
+        except Exception:
+            rows_count = 0
+    elif auto_delimiter:
+        try:
+            detected_delimiter, rows_count = detect_csv_format(stripped)
+            delimiter = detected_delimiter
+        except Exception:
+            delimiter = ","
+            rows_count = 0
+    else:
+        delimiter = ","
+        try:
+            reader = csv.reader(io.StringIO(stripped), delimiter=delimiter)
+            rows_count = sum(1 for _ in reader)
+        except Exception:
+            rows_count = 0
+
+    model_idx = None
+    model_name = None
+    field_count = None
+    model_source = None
+    if auto_notetype and model_infos:
+        nt_name = directives.get("notetype")
+        if nt_name:
+            idx = find_model_index_by_name(model_infos, nt_name)
+            if idx is not None:
+                model_idx = idx
+                model_name = model_infos[idx].name
+                model_source = "directive"
+                try:
+                    field_count = len(mw.col.models.get(model_infos[idx].id)["flds"])
+                except Exception:
+                    field_count = None
+        if model_idx is None:
+            try:
+                best_name, best_fields, best_idx = auto_pick_note_type(
+                    stripped, delimiter, model_infos, header_check
+                )
+            except Exception:
+                best_name, best_fields, best_idx = None, None, None
+            if best_idx is not None:
+                model_idx = best_idx
+                model_name = best_name
+                field_count = best_fields
+                model_source = "auto"
+
+    return {
+        "directives": directives,
+        "content": stripped,
+        "delimiter": delimiter,
+        "detected_delimiter": detected_delimiter,
+        "directive_delimiter": directive_delimiter,
+        "rows_count": rows_count,
+        "model_idx": model_idx,
+        "model_name": model_name,
+        "field_count": field_count,
+        "model_source": model_source,
+        "allow_html": get_directive_bool(raw, "html"),
+        "tags": directives.get("tags", ""),
+    }
+
+
 def auto_pick_note_type(content: str, delimiter: str, model_infos, header_check):
     # Prefer Cloze if we detect cloze patterns
     if detect_cloze_in_text(content):

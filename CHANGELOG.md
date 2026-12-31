@@ -2,6 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
+### [3.5.2] - 2026-12-31
+
+- **Fixed**: Paste mode and drag-and-drop (bulk table) detection now share one detector, so `#notetype`, `#separator`, `#html`, and `#tags` file headers behave identically in both. A single dropped file also syncs the main Note Type, field separator, Allow HTML, and field mapping. Bulk row counts no longer include directive lines.
+
 ### [3.5.1] - 2026-12-13
 
 - **Fixed**: Persisted bulk-table sort, column order, and widths now restore after restarting Anki. Added the empty `config.json` defaults file required by Anki's add-on config API to merge saved user settings from `meta.json`.

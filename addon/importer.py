@@ -168,7 +168,7 @@ def do_import(
             showWarning("Selected note type not found.")
             return
 
-        delimiter = get_delimiter(delimiter_combo, csv_content)
+        delimiter = get_delimiter(delimiter_combo, csv_content, raw_content=raw_content)
         reader = csv.reader(io.StringIO(csv_content), delimiter=delimiter)
         rows = [r for r in reader]
         if not rows:
@@ -405,9 +405,14 @@ def do_import(
         return None
 
 
-def get_delimiter(delimiter_combo, content):
+def get_delimiter(delimiter_combo, content, raw_content=None):
     selection = delimiter_combo.currentText()
     if delimiter_combo.currentIndex() == 0 or selection.startswith("Auto-detect"):
+        # A #separator: header in the original (unstripped) content wins.
+        source = raw_content if raw_content is not None else content
+        forced = detector.get_directive_delimiter(source) if source else None
+        if forced is not None:
+            return forced
         if content:
             try:
                 delimiter, _ = detector.detect_csv_format(content)

@@ -19,11 +19,14 @@ def is_valid_csv_text(text: str) -> bool:
     text = text.strip()
     if not text:
         return False
-    if text.startswith("#notetype:"):
+    if text.startswith("#notetype:") or text.startswith("#separator:"):
         return True
     lines = [line for line in text.splitlines() if line.strip()]
     if not lines:
         return False
+    # Single-field cloze text ({{c1::...}}) is valid even with no separator.
+    if "{{c" in text and "::" in text:
+        return True
     
     # Try delimiters
     for delim in (',', '\t', ';', '|'):
